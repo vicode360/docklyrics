@@ -16,14 +16,14 @@ pub const ART_PX: u32 = 128;
 const BURST: Duration = Duration::from_millis(100);
 const ART_RETRY: Duration = Duration::from_millis(1500);
 
-#[derive(Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Artwork {
     pub size: u32,
     pub bgra: Vec<u8>,
     pub id: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MediaSession {
     pub app: String,
     pub title: String,
@@ -32,6 +32,7 @@ pub struct MediaSession {
     pub can_previous: bool,
     pub can_next: bool,
     pub can_toggle: bool,
+    #[serde(skip)]
     pub artwork: Option<Arc<Artwork>>,
 }
 

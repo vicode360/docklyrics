@@ -2,16 +2,13 @@
 //! All pipe writes are ordered off the UI thread, including hide and quit.
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui_kit::{App, Task};
 use rf_win::single_instance;
 use serde::Serialize;
 
-use crate::media::{Artwork, MediaSession, Transport};
-use crate::{Core, Cue, notify_settings, open_settings_window, send_transport, sync_cue, sync_enabled};
+use crate::media::{Artwork, MediaSession};
+use crate::Cue;
 
-const INTERVAL: Duration = Duration::from_secs(4);
+pub(crate) const INTERVAL: Duration = Duration::from_secs(4);
 const DOCK: &str = "rustyfiles-dock";
 
 #[derive(Serialize)]
@@ -38,42 +35,23 @@ fn thumbnail(a: &Artwork) -> Option<Vec<u8>> {
     Some(image::imageops::resize(&img, 40, 40, image::imageops::FilterType::Triangle).into_raw())
 }
 
+#[derive(Default)]
 pub struct Link {
-    tx: UnboundedSender<String>,
-    hello: Option<Task<()>>,
-    last_ack: Option<Instant>,
+    pub last_ack: Option<Instant>,
     art: Option<u64>,
     visible: bool,
+    pub failed: bool,
 }
 
 impl Link {
-    pub fn new(cx: &mut App) -> Self {
-        let (tx, mut rx) = unbounded::<String>();
-        cx.spawn(async move |cx| {
-            while let Some(data) = rx.next().await {
-                let quit = data == "quit";
-                let msg = if quit { "bye" } else { &data };
-                let wire = format!("docklyrics/1 {msg}");
-                let sent = cx.background_executor().spawn(async move {
-                    single_instance::send_to(DOCK, &wire)
-                }).await;
-                if quit {
-                    cx.update(|cx| cx.quit());
-                    break;
-                }
-                if !sent { cx.update(disconnect); }
-            }
-        }).detach();
-        Self { tx, hello: None, last_ack: None, art: None, visible: false }
-    }
-
     pub fn connected(&self) -> bool { self.last_ack.is_some() }
 
-    fn send(&self, payload: impl Into<String>) {
-        let _ = self.tx.unbounded_send(payload.into());
+    // Only the playback worker writes to the Dock, preserving command order.
+    pub fn send(&mut self, payload: &str) {
+        self.failed = !single_instance::send_to(DOCK, &format!("docklyrics/1 {payload}"));
     }
 
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.art = None;
         self.visible = false;
     }
@@ -94,69 +72,10 @@ impl Link {
             elapsed_ms, duration_ms, looping: cue.looping(), art,
         };
         if let Ok(data) = serde_json::to_string(&frame) {
-            self.send(data);
+            self.send(&data);
             self.art = id;
             self.visible = true;
         }
-    }
-}
-
-fn disconnect(cx: &mut App) {
-    let link = &mut cx.global_mut::<Core>().dock;
-    if link.last_ack.take().is_some() {
-        link.clear();
-        sync_enabled(cx);
-        notify_settings(cx);
-    }
-}
-
-pub fn enable(cx: &mut App) {
-    let c = cx.global_mut::<Core>();
-    if !c.cfg.enabled {
-        c.dock.hello = None;
-        if c.dock.connected() { c.dock.send("bye"); }
-        disconnect(cx);
-        return;
-    }
-    c.dock.send("hello");
-    let hello = cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(INTERVAL).await;
-            cx.update(|cx| {
-                let link = &cx.global::<Core>().dock;
-                link.send("hello");
-                if link.last_ack.is_some_and(|t| t.elapsed() >= INTERVAL * 2) { disconnect(cx); }
-            });
-        }
-    });
-    cx.global_mut::<Core>().dock.hello = Some(hello);
-}
-
-pub fn quit(cx: &mut App) {
-    let link = &mut cx.global_mut::<Core>().dock;
-    link.hello = None;
-    if link.connected() { link.send("quit"); } else { cx.quit(); }
-}
-
-pub fn command(cmd: &str, cx: &mut App) {
-    if cmd == "settings" { return open_settings_window(cx); }
-    let c = cx.global_mut::<Core>();
-    if !c.cfg.enabled { return; }
-    match cmd {
-        "ready" | "refresh" => {
-            let newly_connected = c.dock.last_ack.replace(Instant::now()).is_none();
-            if newly_connected || cmd == "refresh" {
-                c.dock.clear();
-                sync_enabled(cx);
-                sync_cue(cx);
-                notify_settings(cx);
-            }
-        }
-        "uninstalled" => disconnect(cx),
-        "previous" => send_transport(Transport::Previous, cx),
-        "toggle" => send_transport(Transport::PlayPause, cx),
-        "next" => send_transport(Transport::Next, cx),
-        _ => {}
     }
 }
 

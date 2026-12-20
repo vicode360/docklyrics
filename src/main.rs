@@ -5,10 +5,11 @@ mod lyrics;
 mod media;
 mod playback;
 mod win;
+mod worker;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::io::{BufRead, Write};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::unbounded;
@@ -18,10 +19,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
-use crate::lyrics::TrackLyrics;
-use crate::media::{Artwork, Media, MediaSnapshot, Transport};
-use crate::playback::{Cue, LyricsCache, TrackKey};
-use rf_win::single_instance;
+use crate::media::{Artwork, MediaSession};
+use crate::playback::Cue;
 
 const MAX_DELAY: i64 = 5_000;
 
@@ -65,63 +64,89 @@ fn save_config(cfg: &UserConfig) {
     }
 }
 
+// The settings process shares only display state with the playback worker.
+#[derive(Default, Serialize, Deserialize)]
+struct Status {
+    connected: bool,
+    session: Option<MediaSession>,
+    timed: bool,
+    loading: bool,
+    instrumental: Option<bool>,
+    cover: Option<u64>,
+    artwork: Option<Artwork>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Request {
+    Configure(UserConfig),
+    Quit,
+}
+
+fn request(req: Request) {
+    if let Ok(line) = serde_json::to_string(&req) {
+        let _ = writeln!(std::io::stdout().lock(), "{line}");
+    }
+}
+
 struct Core {
     cfg: UserConfig,
-    media: Option<Media>,
-    snap: MediaSnapshot,
-    track_key: Option<TrackKey>,
-    cache: LyricsCache,
-    lyrics: Option<Arc<TrackLyrics>>,
+    info: Status,
     art: Option<(u64, Arc<RenderImage>)>,
-    track_started: Instant,
-    paused_at: Option<Instant>,
-    cue_task: Option<Task<()>>,
     settings_win: Option<WindowHandle<SettingsView>>,
-    _media_task: Option<Task<()>>,
-    fetch_task: Option<Task<()>>,
-    dock: dock::Link,
     dark: bool,
 }
 
 impl Global for Core {}
 
 fn main() {
-    let background = std::env::args().skip(1).any(|a| a == "--background" || a == "-b");
-    let app = format!("docklyrics-{}", single_instance::session_id());
-    let single_instance::Role::Primary(_guard) = single_instance::acquire_app(&app, "settings") else { return };
+    if !std::env::args().any(|a| a == "--settings-ui") {
+        return worker::run();
+    }
     let (tx, mut rx) = unbounded();
-    single_instance::serve_app(&app, move |cmd| { let _ = tx.unbounded_send(cmd); });
-
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            let msg = if line == "focus" {
+                None
+            } else if let Ok(info) = serde_json::from_str::<Status>(&line) {
+                Some(info)
+            } else {
+                continue;
+            };
+            if tx.unbounded_send(msg).is_err() { break; }
+        }
+    });
     gpui_kit::application()
         .with_quit_mode(QuitMode::Explicit)
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let dock = dock::Link::new(cx);
             cx.set_global(Core {
                 cfg: load_config(),
-                media: None,
-                snap: MediaSnapshot::default(),
-                track_key: None,
-                cache: LyricsCache::default(),
-                lyrics: None,
+                info: Status::default(),
                 art: None,
-                track_started: Instant::now(),
-                paused_at: None,
-                cue_task: None,
                 settings_win: None,
-                _media_task: None,
-                fetch_task: None,
-                dock,
                 dark: win::system_is_dark(),
             });
-            dock::enable(cx);
-            if !background { open_settings_window(cx); }
             cx.spawn(async move |cx| {
-                let _guard = _guard;
-                while let Some(cmd) = rx.next().await {
-                    cx.update(|cx| dock::command(&cmd, cx));
+                while let Some(msg) = rx.next().await {
+                    cx.update(|cx| {
+                        let Some(mut info) = msg else { return open_settings_window(cx) };
+                        let c = cx.global_mut::<Core>();
+                        let old = if c.art.as_ref().map(|a| a.0) != info.cover {
+                            let old = c.art.take();
+                            c.art = info.artwork.take().and_then(|a| art_to_image(&a).map(|im| (a.id, im)));
+                            old
+                        } else { None };
+                        c.info = info;
+                        if let Some((_, image)) = old { cx.drop_image(image, None); }
+                        if cx.global::<Core>().settings_win.is_none() {
+                            open_settings_window(cx);
+                        } else {
+                            notify_settings(cx);
+                        }
+                    });
                 }
+                cx.update(|cx| cx.quit());
             }).detach();
         });
 }
@@ -132,142 +157,6 @@ fn on_message_loop(cx: &App, job: impl FnOnce() + 'static) {
             job();
         })
         .detach();
-}
-
-fn sync_enabled(cx: &mut App) {
-    let c = cx.global::<Core>();
-    let enabled = c.cfg.enabled && c.dock.connected();
-    let has_media = c.media.is_some();
-    if enabled && !has_media {
-        let (tx, mut rx) = unbounded::<MediaSnapshot>();
-        let media = media::subscribe_music(move |snap| {
-            let _ = tx.unbounded_send(snap.clone());
-        });
-        let task = cx.spawn(async move |cx| {
-            while let Some(snap) = rx.next().await {
-                cx.update(|cx| on_media_snapshot(snap, cx));
-            }
-        });
-        let c = cx.global_mut::<Core>();
-        c.media = Some(media);
-        c._media_task = Some(task);
-    } else if !enabled && has_media {
-        let c = cx.global_mut::<Core>();
-        c.media = None;
-        c._media_task = None;
-        on_media_snapshot(MediaSnapshot::default(), cx);
-    }
-}
-
-fn on_media_snapshot(snap: MediaSnapshot, cx: &mut App) {
-    let c = cx.global_mut::<Core>();
-    let now = Instant::now();
-    let session_changed = c.snap.session != snap.session;
-    let session = snap.session.as_ref();
-    if !session_changed
-        && let (Some(old), Some(new)) = (c.snap.timeline, snap.timeline)
-        && old.duration_ms == new.duration_ms
-    {
-        // Keep the existing clock for tiny timestamp jitter, without accumulating drift.
-        let playing = session.is_some_and(|s| s.playing);
-        if old.position_at(now, playing).abs_diff(new.position_at(now, playing)) < 25 {
-            return;
-        }
-    }
-    let new_key = session.and_then(|s| TrackKey::new(&s.title, &s.artist, snap.timeline.map(|t| t.duration_ms)));
-    let track_changed = new_key != c.track_key;
-    let mut lookup = None;
-    if track_changed {
-        c.fetch_task = None;
-        c.track_key = new_key;
-        c.lyrics = c.track_key.as_ref().and_then(|key| c.cache.get(key));
-        if c.lyrics.is_none() {
-            lookup = c.track_key.clone();
-        }
-        c.track_started = now;
-        c.paused_at = None;
-    }
-    if session.is_some_and(|s| s.playing) {
-        if let Some(paused) = c.paused_at.take() {
-            c.track_started += now.saturating_duration_since(paused);
-        }
-    } else {
-        c.paused_at.get_or_insert(now);
-    }
-    let art = session.and_then(|s| s.artwork.as_deref());
-    if c.art.as_ref().map(|(id, _)| *id) != art.map(|a| a.id) {
-        c.art = art.and_then(|a| art_to_image(a).map(|im| (a.id, im)));
-    }
-    let has_timeline_changed = c.snap.timeline.is_some() != snap.timeline.is_some();
-    c.snap = snap;
-
-    if let Some(key) = lookup {
-        let task = cx.spawn(async move |cx| {
-            // Cancel short-lived selections before starting a blocking WinHTTP request.
-            cx.background_executor().timer(Duration::from_millis(180)).await;
-            let (key, result) = cx.background_executor().spawn(async move {
-                let result = lyrics::fetch(&key.title, &key.artist, key.duration_ms).map(Arc::new);
-                (key, result)
-            }).await;
-            cx.update(|cx| {
-                let c = cx.global_mut::<Core>();
-                if c.track_key.as_ref() != Some(&key) {
-                    return;
-                }
-                c.fetch_task = None;
-                if let Some(lyrics) = result {
-                    c.cache.insert(key, lyrics.clone());
-                    c.lyrics = Some(lyrics);
-                }
-                sync_cue(cx);
-                notify_settings(cx);
-            });
-        });
-        cx.global_mut::<Core>().fetch_task = Some(task);
-    }
-
-    sync_cue(cx);
-    if session_changed || track_changed || has_timeline_changed {
-        notify_settings(cx);
-    }
-}
-
-fn sync_cue(cx: &mut App) {
-    cx.global_mut::<Core>().cue_task = None;
-    let Some(mut delay) = update_cue(cx) else { return };
-    let task = cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(delay).await;
-            let Some(next) = cx.update(update_cue) else { break };
-            delay = next;
-        }
-    });
-    cx.global_mut::<Core>().cue_task = Some(task);
-}
-
-fn update_cue(cx: &mut App) -> Option<Duration> {
-    let c = cx.global_mut::<Core>();
-    if !c.cfg.enabled || !c.dock.connected() { return None; }
-    if c.track_key.is_none() {
-        c.dock.hide();
-        return None;
-    }
-    let now = Instant::now();
-    let s = c.snap.session.as_ref()?;
-    let timeline = c.snap.timeline;
-    let pos = timeline.map_or(0, |t| t.position_at(now, s.playing));
-    let lyrics = c.lyrics.as_deref().filter(|tl| timeline.is_some() || tl.instrumental);
-    let cue = Cue::new(s, lyrics, pos, c.cfg.delay_ms);
-    let fallback = c.paused_at.unwrap_or(now).saturating_duration_since(c.track_started).as_millis() as u64;
-    let (elapsed, duration) = cue.scroll_clock(timeline, now, s.playing, fallback);
-    c.dock.show(s, &cue, elapsed, duration);
-    timeline.and_then(|t| cue.next_change(pos, t.duration_ms, s.playing))
-}
-
-fn send_transport(t: Transport, cx: &App) {
-    if let Some(m) = cx.global::<Core>().media.as_ref() {
-        m.transport(t);
-    }
 }
 
 fn notify_settings(cx: &mut App) {
@@ -316,8 +205,7 @@ fn open_settings_window(cx: &mut App) {
             }
             window.on_window_should_close(cx, |_, cx| {
                 cx.defer(|cx| {
-                    cx.global_mut::<Core>().settings_win = None;
-
+                    cx.quit();
                 });
                 true
             });
@@ -337,8 +225,7 @@ struct SettingsView {
 fn adjust_timing(delta: i64, cx: &mut Context<SettingsView>) {
     let cfg = &mut cx.global_mut::<Core>().cfg;
     cfg.delay_ms = if delta == 0 { 0 } else { (cfg.delay_ms + delta).clamp(-MAX_DELAY, MAX_DELAY) };
-    save_config(cfg);
-    sync_cue(cx);
+    request(Request::Configure(cfg.clone()));
     cx.notify();
 }
 
@@ -362,26 +249,26 @@ impl Render for SettingsView {
 
         let (dock_label, status_color) = if !enabled {
             ("Lyrics turned off", muted)
-        } else if c.dock.connected() {
+        } else if c.info.connected {
             ("Connected to the left Dock island", color(0x50d6a0, 0x148760))
         } else {
             ("Waiting for a compatible rustyfiles Dock", muted)
         };
-        let (title, subtitle, status) = match &c.snap.session {
+        let (title, subtitle, status) = match &c.info.session {
             Some(s) if !s.title.trim().is_empty() => {
                 let detail = if s.artist.is_empty() { s.app.clone() } else { format!("{} · {}", s.artist, s.app) };
-                let state = match &c.lyrics {
+                let state = match &c.info.instrumental {
                     _ if !s.playing => "Paused",
-                    _ if c.fetch_task.is_some() => "Loading",
-                    Some(tl) if tl.instrumental => "Instrumental",
-                    _ if c.snap.timeline.is_none() => "No timing",
+                    _ if c.info.loading => "Loading",
+                    Some(true) => "Instrumental",
+                    _ if !c.info.timed => "No timing",
                     Some(_) => "Synced",
                     None => "No lyrics",
                 };
                 (s.title.clone(), detail, Some(state))
             }
             _ if !enabled => ("Music detection is off".into(), "Turn on lyrics to follow your music.".into(), None),
-            _ if !c.dock.connected() => ("Waiting for the Dock".into(), "Install from Add-ons and enable the updated Dock.".into(), None),
+            _ if !c.info.connected => ("Waiting for the Dock".into(), "Install from Add-ons and enable the updated Dock.".into(), None),
             _ => ("Waiting for music".into(), "Play a song in Spotify, Apple Music or YouTube Music.".into(), None),
         };
 
@@ -445,8 +332,7 @@ impl Render for SettingsView {
                     .child(toggle("sw-enabled", enabled).on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
                         let cfg = &mut cx.global_mut::<Core>().cfg;
                         cfg.enabled = !cfg.enabled;
-                        save_config(cfg);
-                        dock::enable(cx);
+                        request(Request::Configure(cfg.clone()));
                         cx.notify();
                     }))))
                 .child(separator())
@@ -472,8 +358,8 @@ impl Render for SettingsView {
                 .child(div().id("btn-quit").px(px(10.)).py(px(6.)).rounded(px(7.)).cursor_pointer()
                     .text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(color(0xffa69c, 0xb42f31))
                     .hover(move |d| d.bg(subtle))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        dock::quit(cx);
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        request(Request::Quit);
                     })
                     .child("Quit DockLyrics")))
     }
@@ -481,7 +367,27 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::UserConfig;
+    use super::{Request, Status, UserConfig};
+
+    #[test]
+    fn settings_commands_preserve_negative_offsets_and_quit_separately() {
+        let cfg = UserConfig { enabled: false, delay_ms: -250 };
+        let line = serde_json::to_string(&Request::Configure(cfg)).unwrap();
+        let Request::Configure(value) = serde_json::from_str(&line).unwrap() else { panic!() };
+        assert!(!value.enabled);
+        assert_eq!(value.delay_ms, -250);
+        assert!(matches!(serde_json::from_str::<Request>(r#""Quit""#), Ok(Request::Quit)));
+    }
+
+    #[test]
+    fn status_identifies_a_retained_cover_without_retransmitting_pixels() {
+        let info = Status { cover: Some(42), timed: true, instrumental: Some(false), ..Default::default() };
+        let line = serde_json::to_string(&info).unwrap();
+        let received: Status = serde_json::from_str(&line).unwrap();
+        assert_eq!(received.cover, Some(42));
+        assert!(received.artwork.is_none());
+        assert_eq!(received.instrumental, Some(false));
+    }
 
     #[test]
     fn older_settings_keep_the_enabled_flag_with_zero_delay() {
