@@ -1,18 +1,31 @@
 # DockLyrics
 
-DockLyrics puts synchronized lyrics **inside the left island of the rustyfiles Dock**, next to Search. The island expands to fit the current and next lines. It returns to its usual width when you switch lyrics off, quit the add-on or stop the media session.
+Follow the current and next lines of a song **beside Search in the rustyfiles Dock**. Hover over the lyrics to pause, resume or change tracks. Move the pointer away to see the full lines again.
 
-![DockLyrics inside the left island](docs/lyrics.png)
+![Spotify playback in the Dock showing hover controls, pause, resume, previous and next](docs/dock-playback.gif)
+
+**Requires Windows x64 and a compatible Dock.** The [personal fork](https://github.com/vicode360/rustyfiles/tree/personal/docklyrics) includes the integration from [PR #4299](https://github.com/gelenmedya/rustyfiles/pull/4299). The official rustyfiles 1.3.1 release cannot display lyrics.
 
 ## Install
-
-DockLyrics 0.3 requires a Windows x64 build of rustyfiles with the [left-island integration in PR #4299](https://github.com/gelenmedya/rustyfiles/pull/4299). Older builds do not understand the add-on's messages. On those builds the add-on waits for a compatible Dock.
 
 1. In rustyfiles, enable the bottom Dock on your primary display.
 2. Go to **Settings → Add-ons → DockLyrics**. Choose **Install** and then **Open**.
 3. Enable **Show lyrics** and play a song in a supported player such as Spotify, Apple Music or YouTube Music. Browser sessions need album metadata.
 
-To try the change before it reaches the main catalog, use the rustyfiles build and `addons.json` from the PR. Set `RUSTYFILES_ADDONS_MANIFEST` to the full path of that file before starting rustyfiles. Install through Add-ons so the Dock can find the installed program.
+If Settings says **Waiting for the Dock**, check that the Dock is running and your build supports DockLyrics. Install through Add-ons so the Dock can find the program.
+
+<details>
+<summary>Testing the upstream PR with a local catalog</summary>
+
+Build the PR branch and set `RUSTYFILES_ADDONS_MANIFEST` to the full path of its `addons.json` before starting rustyfiles. The personal branch already uses its own catalog.
+
+</details>
+
+## Opening Start
+
+When Start expands from the Dock, Search slides across the lyrics. Close Start and the lines return in the same place. The recording plays at one-third speed.
+
+<img src="docs/start-transition.gif" width="360" alt="Start expands from the left island as Search pushes the lyrics out, then closes and restores them">
 
 ## Controls
 
