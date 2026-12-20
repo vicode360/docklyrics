@@ -1,4 +1,4 @@
-# DockLyrics
+# <img src="assets/icon.png" alt="" width="44" height="44" align="middle"> DockLyrics
 
 Follow the current and next lines of a song **beside Search in the rustyfiles Dock**. Hover over the lyrics to pause, resume or change tracks. Move the pointer away to see the full lines again.
 
