@@ -58,6 +58,8 @@ pub struct Cue {
 }
 
 impl Cue {
+    pub fn looping(&self) -> bool { !self.timed }
+
     pub fn new(session: &MediaSession, lyrics: Option<&TrackLyrics>, position: u64, delay: i64) -> Self {
         let title = session.title.trim();
         let artist = session.artist.trim();

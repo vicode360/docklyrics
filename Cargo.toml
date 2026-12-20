@@ -1,10 +1,10 @@
 [package]
 name = "docklyrics"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Synchronized lyrics island for the rustyfiles Dock (Spotify, Apple Music, YouTube Music)"
+description = "Synchronized lyrics inside the left island of the rustyfiles Dock"
 
 [dependencies]
 gpui-kit = "1.0.0"
@@ -13,13 +13,12 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.9"
 anyhow = "1"
 log = "0.4"
 dirs = "6"
 
 [target.'cfg(windows)'.dependencies]
-rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "662a6772b102d4409f4543b779a2e6520bfcb32b" }
+rf-win = { git = "https://github.com/gelenmedya/rustyfiles", rev = "662a6772b102d4409f4543b779a2e6520bfcb32b" }
 windows = { version = "0.62", features = [
     "Foundation",
     "Media_Control",
