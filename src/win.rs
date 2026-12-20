@@ -462,6 +462,7 @@ fn dock_gaps(islands: &mut [PxRect], mon: PxRect, scale: f32) -> DockSlot {
 /// Visual preferences synced from `%APPDATA%\rustyfiles\settings.toml`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RfPrefs {
+    pub native_lyrics: bool,
     pub corner_radius: f32,
     pub opaque: bool,
     pub adaptive_tone: bool,
@@ -476,6 +477,7 @@ pub struct RfPrefs {
 impl Default for RfPrefs {
     fn default() -> Self {
         Self {
+            native_lyrics: false,
             corner_radius: 24.0,
             opaque: false,
             adaptive_tone: true,
@@ -497,7 +499,9 @@ pub struct RfPrefsReader {
 
 impl RfPrefsReader {
     pub fn new() -> Self {
-        let path = dirs::config_dir().map(|d| d.join("rustyfiles").join("settings.toml"));
+        let path = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|p| !p.is_empty())
+            .map(PathBuf::from).or_else(|| dirs::config_dir().map(|d| d.join("rustyfiles")))
+            .map(|d| d.join("settings.toml"));
         Self { path, last_mod: None, cached: RfPrefs::default() }
     }
 
@@ -510,7 +514,9 @@ impl RfPrefsReader {
         }
         if mtime.is_none() {
             self.last_mod = None;
-            return (self.cached, false);
+            let changed = self.cached.native_lyrics;
+            self.cached.native_lyrics = false;
+            return (self.cached, changed);
         }
         let Ok(raw) = std::fs::read_to_string(path) else { return (self.cached, false) };
         let Ok(tbl) = raw.parse::<toml::Table>() else { return (self.cached, false) };
@@ -525,6 +531,7 @@ impl RfPrefsReader {
         };
 
         let next = RfPrefs {
+            native_lyrics: flag("dock_lyrics", false),
             corner_radius: num("dock_corner_radius", 24.0).clamp(4.0, 32.0),
             opaque: flag("dock_opaque", false),
             adaptive_tone: flag("dock_adaptive_tone", true),
@@ -539,6 +546,20 @@ impl RfPrefsReader {
         self.cached = next;
         (self.cached, changed)
     }
+}
+
+#[test]
+fn native_lyrics_standby_follows_rustyfiles_preferences() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("docklyrics-prefs-{}.toml", std::process::id()));
+    let mut reader = RfPrefsReader { path: Some(path.clone()), last_mod: None, cached: RfPrefs::default() };
+    assert!(!reader.refresh().0.native_lyrics);
+    std::fs::File::create_new(&path).unwrap().write_all(b"dock_lyrics = true\n").unwrap();
+    let (active, changed) = reader.refresh();
+    std::fs::remove_file(path).unwrap();
+    assert!(changed && active.native_lyrics);
+    let (inactive, changed) = reader.refresh();
+    assert!(changed && !inactive.native_lyrics);
 }
 
 pub fn system_is_dark() -> bool {

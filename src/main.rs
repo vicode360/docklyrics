@@ -238,8 +238,9 @@ fn open_island_window(cx: &mut App) {
 }
 
 fn sync_enabled(cx: &mut App) {
-    let enabled = cx.global::<Core>().cfg.enabled;
-    let has_media = cx.global::<Core>().media.is_some();
+    let c = cx.global::<Core>();
+    let enabled = c.cfg.enabled && !c.rf_prefs.native_lyrics;
+    let has_media = c.media.is_some();
     if enabled && !has_media {
         let (tx, mut rx) = unbounded::<MediaSnapshot>();
         let media = media::subscribe_music(move |snap| {
@@ -259,6 +260,7 @@ fn sync_enabled(cx: &mut App) {
         c._media_task = None;
         on_media_snapshot(MediaSnapshot::default(), cx);
     }
+    sync_dock_watch(cx);
 }
 
 fn on_media_snapshot(snap: MediaSnapshot, cx: &mut App) {
@@ -340,10 +342,12 @@ fn on_media_snapshot(snap: MediaSnapshot, cx: &mut App) {
     }
 }
 
-// No window enumeration or file polling when neither window needs the Dock.
+// Custom RustyFiles builds may render lyrics themselves. Wait for that switch to
+// turn off without starting a second media listener, network request or island.
 fn sync_dock_watch(cx: &mut App) {
     let c = cx.global_mut::<Core>();
-    if c.track_key.is_none() && c.settings_win.is_none() {
+    let waiting_for_native = c.cfg.enabled && c.rf_prefs.native_lyrics;
+    if c.track_key.is_none() && c.settings_win.is_none() && !waiting_for_native {
         c.dock_task = None;
         c.slot = DockSlot::Hidden;
         return;
@@ -356,7 +360,8 @@ fn sync_dock_watch(cx: &mut App) {
         loop {
             let (next_reader, prefs, slot) = cx.background_executor().spawn(async move {
                 let (prefs, _) = reader.refresh();
-                (reader, prefs, win::find_dock_slot())
+                let slot = if prefs.native_lyrics { DockSlot::Hidden } else { win::find_dock_slot() };
+                (reader, prefs, slot)
             }).await;
             reader = next_reader;
             let delay = cx.update(|cx| {
@@ -368,6 +373,7 @@ fn sync_dock_watch(cx: &mut App) {
                     prefs.dark_theme
                 };
                 let prefs_changed = prefs != c.rf_prefs;
+                let native_changed = prefs.native_lyrics != c.rf_prefs.native_lyrics;
                 let slot_changed = slot != c.slot;
                 let tone_changed = dark != c.dark_fg;
                 let running = c.glass_attached && matches!(rf_glass::state(c.island_hwnd), rf_glass::GlassState::Running);
@@ -379,6 +385,9 @@ fn sync_dock_watch(cx: &mut App) {
                     c.slot = slot;
                     if prefs_changed {
                         apply_glass_look(&prefs);
+                    }
+                    if native_changed {
+                        sync_enabled(cx);
                     }
                     sync_island_geometry(cx);
                     sync_cue(cx);
@@ -706,10 +715,12 @@ impl Render for IslandView {
                     d.cursor_pointer()
                         .hover(move |s| s.bg(hover_fill))
                         .active(move |s| s.bg(plate_fill))
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            cx.stop_propagation();
-                            send_transport(cmd, cx);
-                        })
+                })
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    if enabled {
+                        send_transport(cmd, cx);
+                    }
                 })
                 .child(Icon::new(icon).size(px(12.5 * k)).text_color(text_primary))
         };
@@ -853,6 +864,7 @@ impl Render for SettingsView {
 
         let (dock_label, status_color) = match c.slot {
             _ if !enabled => ("Lyrics turned off", muted),
+            _ if c.rf_prefs.native_lyrics => ("RustyFiles is showing lyrics", muted),
             DockSlot::Ready { .. } if Layout::fit(c.slot, 0.0).is_none() =>
                 ("Waiting for more space on the Dock", color(0xf7b55b, 0xb76311)),
             DockSlot::Ready { .. } => ("Connected to rustyfiles Dock", color(0x50d6a0, 0x148760)),
@@ -873,6 +885,7 @@ impl Render for SettingsView {
                 (s.title.clone(), detail, Some(state))
             }
             _ if !enabled => ("Music detection is off".into(), "Turn on lyrics to follow your music.".into(), None),
+            _ if c.rf_prefs.native_lyrics => ("DockLyrics is on standby".into(), "Turn off built-in lyrics to use the add-on.".into(), None),
             _ => ("Waiting for music".into(), "Play a song in Spotify, Apple Music or YouTube Music.".into(), None),
         };
 

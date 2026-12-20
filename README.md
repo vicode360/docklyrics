@@ -2,6 +2,8 @@
 
 DockLyrics shows the current and next lines of a song on the [rustyfiles](https://github.com/gelenmedya/rustyfiles) Dock for Windows. It reads playback information from Windows media sessions (SMTC) and looks up synchronized lyrics on [LRCLIB](https://lrclib.net).
 
+![Current and next lines](docs/lyrics.png) ![Playback controls on hover](docs/controls.png)
+
 ## Using DockLyrics
 
 Open **DockLyrics** from the rustyfiles Add-ons page if available, or run `docklyrics.exe` directly. Closing Settings keeps the add-on running. Use **Quit DockLyrics** to exit, or launch with `--background` to skip Settings.
@@ -10,6 +12,10 @@ Open **DockLyrics** from the rustyfiles Add-ons page if available, or run `dockl
 - **Controls** — Hover for Previous, Play/Pause and Next. Click the island to toggle playback, middle-click to skip, or right-click to open Settings.
 - **Timing** — In Settings, use **−** to show lines earlier or **+** to show them later, in 0.25 second steps up to 5 seconds either way. Click the time to reset. The adjustment applies to all songs and is saved in `%APPDATA%\docklyrics\config.json`.
 - **Appearance** — The island follows the Dock's height, corners, theme and opaque or HyperGlass backdrop. Both lines scroll when the rendered text exceeds the available width.
+
+DockLyrics runs in its own process. If a custom rustyfiles build has built-in lyrics enabled (`dock_lyrics = true`), the add-on waits in standby to avoid showing a second copy. Turning off built-in lyrics lets the add-on take over.
+
+![DockLyrics settings with a sample track](docs/settings.png)
 
 ## Playback and privacy
 

@@ -227,7 +227,7 @@ struct LrcLibRecord {
 fn record_to_lyrics(rec: &LrcLibRecord) -> Option<TrackLyrics> {
     if let Some(synced) = rec.synced_lyrics.as_deref().filter(|s| !s.trim().is_empty()) {
         let lines = parse_lrc(synced);
-        if !lines.is_empty() {
+        if lines.iter().any(|line| !line.text.is_empty()) {
             return Some(TrackLyrics { lines, instrumental: false });
         }
     }
@@ -239,27 +239,21 @@ pub fn parse_get_response(body: &str) -> anyhow::Result<Option<TrackLyrics>> {
 }
 
 pub fn parse_search_response(body: &str, duration_ms: Option<u64>) -> anyhow::Result<Option<TrackLyrics>> {
-    let list: Vec<LrcLibRecord> = serde_json::from_str(body)?;
-    let target_s = duration_ms.filter(|&d| d > 0).map(|d| d as f64 / 1000.0);
-    let mut best: Option<(f64, TrackLyrics)> = None;
-    let mut instrumental = false;
-
-    for rec in &list {
-        let Some(tl) = record_to_lyrics(rec) else { continue };
-        if tl.instrumental {
-            instrumental = true;
-            continue;
-        }
-        let dist = match (target_s, rec.duration) {
-            (Some(t), Some(d)) => (t - d).abs(),
-            (Some(_), None) => f64::INFINITY,
-            (None, _) => 0.0,
-        };
-        if best.as_ref().is_none_or(|(b, _)| dist < *b) {
-            best = Some((dist, tl));
-        }
+    let mut list: Vec<LrcLibRecord> = serde_json::from_str(body)?;
+    // Rank the metadata first. Usually only one LRC file needs to be parsed.
+    if let Some(ms) = duration_ms.filter(|&d| d > 0) {
+        let target = ms as f64 / 1000.;
+        let distance = |r: &LrcLibRecord| r.duration.map_or(f64::INFINITY, |d| (target - d).abs());
+        list.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
     }
-    Ok(best.map(|(_, tl)| tl).or_else(|| instrumental.then(|| TrackLyrics { lines: Vec::new(), instrumental: true })))
+    let mut instrumental = None;
+    for track in list.iter().filter_map(record_to_lyrics) {
+        if !track.instrumental {
+            return Ok(Some(track));
+        }
+        instrumental = Some(track);
+    }
+    Ok(instrumental)
 }
 
 pub fn fetch(title: &str, artist: &str, duration_ms: Option<u64>) -> Option<TrackLyrics> {
@@ -309,6 +303,20 @@ mod tests {
         assert!(parse_lrc("[00:61]bad\n[18446744073709551615:00]bad").is_empty());
         assert_eq!(parse_lrc("[00:01]Text\n[offset:2000]")[0].time_ms, 0);
         assert!(parse_lrc("[offset:-9223372036854775808]\n[00:01]Text")[0].time_ms > 1000);
+    }
+
+    #[test]
+    fn search_skips_invalid_candidates_and_keeps_source_order_on_ties() {
+        let json = r#"[
+            {"duration": 200, "instrumental": true},
+            {"duration": 200, "syncedLyrics": "invalid"},
+            {"duration": 200, "syncedLyrics": "[00:02] "},
+            {"duration": 201, "syncedLyrics": "[00:01]First"},
+            {"duration": 199, "syncedLyrics": "[00:01]Second"}
+        ]"#;
+        for target in [Some(200_000), None] {
+            assert_eq!(parse_search_response(json, target).unwrap().unwrap().lines[0].text, "First");
+        }
     }
 
     #[test]
