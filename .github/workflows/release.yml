@@ -1,0 +1,53 @@
+name: Build DockLyrics release
+run-name: Build ${{ inputs.tag }} for Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        type: string
+        required: true
+        default: v0.3.0
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      TAG: ${{ inputs.tag }}
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - name: Check the release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected vMAJOR.MINOR.PATCH' }
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json url
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Build the tagged sources
+        run: |
+          $revision = git rev-parse HEAD
+          $manifest = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ("v$($manifest.packages[0].version)" -cne $env:TAG) { throw 'Version does not match tag' }
+          "Source: $env:TAG at $revision" >> $env:GITHUB_STEP_SUMMARY
+          rustc -Vv
+          cargo build --locked --release --target x86_64-pc-windows-msvc --bin docklyrics
+
+      - name: Package and publish the ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "docklyrics-$($env:TAG.Substring(1))-x64-ci.zip"
+          Compress-Archive -LiteralPath 'target/x86_64-pc-windows-msvc/release/docklyrics.exe', 'LICENSE' -DestinationPath $zip
+          $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$zip ($((Get-Item $zip).Length) bytes) SHA-256: $sha" >> $env:GITHUB_STEP_SUMMARY
+          gh release upload $env:TAG $zip --repo $env:GITHUB_REPOSITORY
