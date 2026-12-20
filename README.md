@@ -1,25 +1,30 @@
 # DockLyrics
 
-Synchronized music lyrics island for the [rustyfiles](https://github.com/gelenmedya/rustyfiles) Dock on Windows.
+DockLyrics shows the current and next lines of a song on the [rustyfiles](https://github.com/gelenmedya/rustyfiles) Dock for Windows. It reads playback information from Windows media sessions (SMTC) and looks up synchronized lyrics on [LRCLIB](https://lrclib.net).
 
-Built with Rust, `gpui-kit`, and `rf-glass` (HyperGlass), so it matches your rustyfiles Dock's glass backdrop, corner roundness, adaptive light/dark tone, and size automatically.
+## Using DockLyrics
 
-## Features
+Open **DockLyrics** from the rustyfiles Add-ons page if available, or run `docklyrics.exe` directly. Closing Settings keeps the add-on running. Use **Quit DockLyrics** to exit, or launch with `--background` to skip Settings.
 
-- **Real-time synchronized lyrics** via Windows SMTC + [LRCLIB](https://lrclib.net) (no API key required).
-- **Music-only filtering:** follows Spotify, Apple Music, YouTube Music (desktop/PWA and web tabs with album metadata), Tidal, Deezer, and dedicated music players — ignoring regular YouTube videos, Twitch, VLC, or chat apps.
-- **Fluid animations:** 300 ms cubic ease-out slide+fade line transitions, smooth horizontal marquee scrolling for long verses (never cuts off with `...`), and 60 fps hover-expanded media controls (Previous, Play/Pause, Next).
-- **Smart Dock integration:** sits right beside the Dock's left island, hides automatically when the Start panel opens or when the Dock hides for full-screen apps, and uses 0% CPU while paused or idle.
+- **Placement** — The island prefers the gap on the left of the primary monitor's bottom Dock. If the player fills that gap, it tries the space between the middle and right islands. It hides when neither gap fits, while a Dock panel is open, or when the Dock is hidden.
+- **Controls** — Hover for Previous, Play/Pause and Next. Click the island to toggle playback, middle-click to skip, or right-click to open Settings.
+- **Timing** — In Settings, use **−** to show lines earlier or **+** to show them later, in 0.25 second steps up to 5 seconds either way. Click the time to reset. The adjustment applies to all songs and is saved in `%APPDATA%\docklyrics\config.json`.
+- **Appearance** — The island follows the Dock's height, corners, theme and opaque or HyperGlass backdrop. Both lines scroll when the rendered text exceeds the available width.
 
-## Usage
+## Playback and privacy
 
-Install **DockLyrics** from the **Add-ons** page in rustyfiles and click **Open** to launch it and configure settings (enable/disable, Start with Windows, or right-click the lyrics island on the Dock anytime to reopen Settings).
+DockLyrics follows supported players such as Spotify, Apple Music, YouTube Music, Tidal and Deezer. Browser sessions need album metadata. When lyrics or playback timing are unavailable, the island shows the title and artist.
 
-## Building
+Lookups send the song title, artist and available duration to LRCLIB. Results for the last 20 tracks are kept in memory until you quit. Skip events are debounced before lookup. With Settings closed and no track, the add-on stops polling the Dock. While a track is paused it still checks Dock visibility, but stops the lyric timer and scrolling.
+
+## Building on Windows
 
 ```powershell
-cargo build --release
+cargo test --locked
+cargo build --release --locked
 ```
+
+The executable is written to `target\release\docklyrics.exe`.
 
 ## License
 

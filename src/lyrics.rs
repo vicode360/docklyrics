@@ -25,20 +25,26 @@ pub struct TrackLyrics {
 pub struct ActiveLyrics<'a> {
     pub current: &'a str,
     pub next: Option<&'a str>,
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
 }
 
 impl TrackLyrics {
-    pub fn at(&self, position_ms: u64) -> Option<ActiveLyrics<'_>> {
+    pub fn at(&self, position_ms: u64, delay_ms: i64) -> Option<ActiveLyrics<'_>> {
         if self.lines.is_empty() {
             return None;
         }
-        let idx = self.lines.partition_point(|l| l.time_ms <= position_ms);
-        let current = if idx == 0 { "" } else { self.lines[idx - 1].text.as_str() };
-        let next = self.lines[idx..].iter().find(|l| !l.text.is_empty()).map(|l| l.text.as_str());
-        Some(ActiveLyrics { current, next })
+        let time = |line: &LyricLine| line.time_ms.saturating_add_signed(delay_ms);
+        let idx = self.lines.partition_point(|l| time(l) <= position_ms);
+        let current = idx.checked_sub(1).map(|i| &self.lines[i]);
+        Some(ActiveLyrics {
+            current: current.map_or("", |l| l.text.as_str()),
+            next: self.lines[idx..].iter().find(|l| !l.text.is_empty()).map(|l| l.text.as_str()),
+            start_ms: current.map_or(0, time),
+            end_ms: self.lines.get(idx).map(time),
+        })
     }
 }
-
 pub fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
@@ -90,7 +96,8 @@ pub fn http_get(url: &str, timeout_ms: u32) -> anyhow::Result<String> {
     let (host_w, path_w) = (wide_null(host), wide_null(path));
     let started = std::time::Instant::now();
     unsafe {
-        let agent = w!("docklyrics/0.1.0 (https://github.com/vicode360/docklyrics)");
+        let agent = wide_null(concat!("docklyrics/", env!("CARGO_PKG_VERSION"), " (https://github.com/vicode360/docklyrics)"));
+        let agent = PCWSTR(agent.as_ptr());
         let mut session = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
         if session.is_null() {
             session = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
@@ -155,41 +162,42 @@ fn parse_timestamp(tag: &str) -> Option<u64> {
         None => (rest, 0),
     };
     let secs: u64 = secs_s.parse().ok()?;
-    Some(mins.saturating_mul(60_000).saturating_add(secs.saturating_mul(1_000)).saturating_add(frac_ms))
+    if secs >= 60 {
+        return None;
+    }
+    mins.checked_mul(60_000)?.checked_add(secs * 1_000 + frac_ms)
 }
 
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     let mut offset_ms: i64 = 0;
-    let mut entries: Vec<(u64, String)> = Vec::new();
-
-    for mut s in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    let mut entries = Vec::new();
+    for mut s in raw.trim_start_matches('\u{feff}').lines().map(str::trim) {
         let mut times = Vec::new();
-        while let Some(end) = s.strip_prefix('[').and_then(|r| r.find(']')) {
-            let inside = &s[1..=end];
-            if let Some(ts) = parse_timestamp(inside) {
+        while let Some((tag, rest)) = s.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            if let Some(ts) = parse_timestamp(tag) {
                 times.push(ts);
-            } else if let Some((k, v)) = inside.split_once(':')
-                && k.trim().eq_ignore_ascii_case("offset")
-                && let Ok(off) = v.trim().parse::<i64>()
+            } else if let Some((key, value)) = tag.split_once(':')
+                && key.trim().eq_ignore_ascii_case("offset")
+                && let Ok(off) = value.trim().parse::<i64>()
             {
                 offset_ms = off;
+            } else if !times.is_empty() {
+                // Preserve sung text such as "[Chorus]" after a timestamp.
+                break;
             }
-            s = &s[end + 2..];
+            s = rest.trim_start();
         }
-        let text = s.trim();
-        for t in times {
-            entries.push((t, text.to_string()));
+        for time_ms in times {
+            entries.push(LyricLine { time_ms, text: s.to_owned() });
         }
     }
 
-    let mut lines: Vec<LyricLine> = entries
-        .into_iter()
-        .map(|(t, text)| LyricLine { time_ms: (t as i64 - offset_ms).max(0) as u64, text })
-        .collect();
-    lines.sort_by_key(|l| l.time_ms);
-    lines
+    for line in &mut entries {
+        line.time_ms = line.time_ms.saturating_add_signed(offset_ms.saturating_neg());
+    }
+    entries.sort_by_key(|line| line.time_ms);
+    entries
 }
-
 pub fn get_url(title: &str, artist: &str, duration_ms: Option<u64>) -> String {
     let mut url = format!("{LRCLIB_GET}?track_name={}&artist_name={}", percent_encode(title.trim()), percent_encode(artist.trim()));
     if let Some(ms) = duration_ms.filter(|&d| d > 0) {
@@ -244,7 +252,8 @@ pub fn parse_search_response(body: &str, duration_ms: Option<u64>) -> anyhow::Re
         }
         let dist = match (target_s, rec.duration) {
             (Some(t), Some(d)) => (t - d).abs(),
-            _ => 0.0,
+            (Some(_), None) => f64::INFINITY,
+            (None, _) => 0.0,
         };
         if best.as_ref().is_none_or(|(b, _)| dist < *b) {
             best = Some((dist, tl));
@@ -277,13 +286,35 @@ mod tests {
         assert_eq!(lines[0], LyricLine { time_ms: 4_600, text: "Verse".into() });
         assert_eq!(lines[1], LyricLine { time_ms: 9_500, text: "Chorus".into() });
         let tl = TrackLyrics { lines, instrumental: false };
-        assert_eq!(tl.at(1_000), Some(ActiveLyrics { current: "", next: Some("Verse") }));
-        assert_eq!(tl.at(5_000), Some(ActiveLyrics { current: "Verse", next: Some("Chorus") }));
+        let intro = tl.at(1_000, 0).unwrap();
+        assert_eq!((intro.current, intro.next, intro.end_ms), ("", Some("Verse"), Some(4_600)));
+        let verse = tl.at(5_000, 0).unwrap();
+        assert_eq!((verse.current, verse.next, verse.start_ms), ("Verse", Some("Chorus"), 4_600));
+    }
+
+    #[test]
+    fn delay_moves_the_first_and_last_cue_and_preserves_breaks() {
+        let lines = parse_lrc("\u{feff}[00:00]One\n[00:01]\n[00:02] [Outro]");
+        let tl = TrackLyrics { lines, instrumental: false };
+        assert_eq!(tl.at(249, 250).unwrap().current, "");
+        assert_eq!(tl.at(250, 250).unwrap().current, "One");
+        let gap = tl.at(750, -250).unwrap();
+        assert_eq!((gap.current, gap.next, gap.end_ms), ("", Some("[Outro]"), Some(1750)));
+        assert_eq!(tl.at(1750, -250).unwrap().end_ms, None);
+        assert_eq!(tl.at(0, -250).unwrap().current, "One");
+    }
+
+    #[test]
+    fn malformed_timestamps_and_extreme_offsets_do_not_wrap() {
+        assert!(parse_lrc("[00:61]bad\n[18446744073709551615:00]bad").is_empty());
+        assert_eq!(parse_lrc("[00:01]Text\n[offset:2000]")[0].time_ms, 0);
+        assert!(parse_lrc("[offset:-9223372036854775808]\n[00:01]Text")[0].time_ms > 1000);
     }
 
     #[test]
     fn search_response_picks_closest_duration() {
         let json = r#"[
+            {"syncedLyrics": "[00:01.00]Unknown"},
             {"duration": 240.0, "instrumental": false, "syncedLyrics": "[00:01.00]Far"},
             {"duration": 201.0, "instrumental": false, "syncedLyrics": "[00:01.00]Close"}
         ]"#;

@@ -28,10 +28,10 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EnumWindows, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClassLongPtrW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IsWindowVisible, MINMAXINFO, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
-    SWP_NOZORDER, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_GETMINMAXINFO, WM_MOUSEACTIVATE,
-    WM_NCCALCSIZE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IsWindowVisible, MINMAXINFO,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
+    SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_GETMINMAXINFO,
+    WM_MOUSEACTIVATE, WM_NCCALCSIZE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -209,6 +209,15 @@ pub fn style_island(hwnd: isize) {
     }
 }
 
+pub fn ensure_settings_visible(hwnd: isize) {
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        if !h.is_invalid() && !IsWindowVisible(h).as_bool() {
+            let _ = ShowWindow(h, windows::Win32::UI::WindowsAndMessaging::SW_SHOW);
+        }
+    }
+}
+
 pub fn set_island_visible(hwnd: isize, visible: bool) {
     if hwnd == 0 {
         return;
@@ -249,7 +258,10 @@ pub fn set_rounded_region(hwnd: isize, w_px: i32, h_px: i32, radius_px: f32) {
     let d = (radius_px * 2.0).round() as i32;
     unsafe {
         let rgn = CreateRoundRectRgn(0, 0, w_px.max(1) + 1, h_px.max(1) + 1, d, d);
-        let _ = SetWindowRgn(HWND(hwnd as *mut _), Some(rgn), true);
+        // Windows takes ownership of the region only on success.
+        if !rgn.is_invalid() && SetWindowRgn(HWND(hwnd as *mut _), Some(rgn), true) == 0 {
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(rgn.into());
+        }
     }
 }
 
@@ -273,12 +285,10 @@ pub enum DockSlot {
     Hidden,
     /// Start menu or left-side panel is currently open: hide lyrics until it closes.
     PanelOpen,
-    /// Ready to display beside the Dock's left island.
+    /// Free rectangles in device pixels, with the Dock's margins already removed.
     Ready {
-        left_island: PxRect,
-        /// Hard right limit (device px) before colliding with the middle island.
-        max_right: i32,
-        scale: f32,
+        left: PxRect,
+        right: Option<PxRect>,
     },
 }
 
@@ -355,9 +365,15 @@ pub fn find_dock_slot() -> DockSlot {
             if !IsWindowVisible(hwnd).as_bool() {
                 return true.into();
             }
+            // Reject non-GPUI windows before opening processes to query their paths.
+            let mut cls_buf = [0u16; 16];
+            let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+            if !cls_buf[..cls_len as usize].iter().copied().eq("Zed::Window".encode_utf16()) {
+                return true.into();
+            }
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 || !is_rustyfiles_pid(pid, &mut ctx.pids) {
+            if pid == 0 || pid == std::process::id() || !is_rustyfiles_pid(pid, &mut ctx.pids) {
                 return true.into();
             }
             let mut r = RECT::default();
@@ -372,8 +388,8 @@ pub fn find_dock_slot() -> DockSlot {
             if win.right <= ctx.mon.left + 8 || win.left >= ctx.mon.right - 8 || win.bottom <= ctx.mon.top + 8 || win.top >= ctx.mon.bottom + 8 {
                 return true.into();
             }
-            // Ignore the full-screen desktop cover (`shell_desktop_cover`).
-            if win.width() >= ctx.mon.width() - 8 && win.height() >= ctx.mon.height() - 8 {
+            // Ignore the full-screen desktop cover (`shell_desktop_cover`, e.g. 1920x1079).
+            if win.width() >= ctx.mon.width() - 16 && win.height() >= ctx.mon.height() - 16 {
                 return true.into();
             }
 
@@ -418,24 +434,29 @@ pub fn find_dock_slot() -> DockSlot {
     if ctx.panel_open {
         return DockSlot::PanelOpen;
     }
-    if ctx.islands.is_empty() {
-        return DockSlot::Hidden;
-    }
-    ctx.islands.sort_by_key(|r| r.left);
-    let left = ctx.islands[0];
-    // Only treat it as the Left Island if it actually sits on the left half of the monitor.
-    if left.left > mon.left + mon.width() / 2 {
+    dock_gaps(&mut ctx.islands, mon, scale)
+}
+
+fn dock_gaps(islands: &mut [PxRect], mon: PxRect, scale: f32) -> DockSlot {
+    islands.sort_unstable_by_key(|r| r.left);
+    let Some(&first) = islands.first() else { return DockSlot::Hidden };
+    if first.left > mon.left + mon.width() / 2 {
         return DockSlot::Hidden;
     }
     let gap = (8.0 * scale).round() as i32;
-    let max_right = ctx
-        .islands
-        .iter()
-        .skip(1)
-        .find(|r| r.left >= left.right)
-        .map_or(mon.right - gap, |mid| mid.left - gap);
-
-    DockSlot::Ready { left_island: left, max_right, scale }
+    let between = |start: i32, end: i32, anchor: PxRect| PxRect {
+        left: start + gap,
+        right: end - gap,
+        ..anchor
+    };
+    let left = between(first.right, islands.get(1).map_or(mon.right, |r| r.left), first);
+    // An expanded left island (e.g. the built-in player) can consume the entire first gap.
+    let right = (islands.len() >= 3).then(|| {
+        let last = islands[islands.len() - 1];
+        let previous_end = islands[..islands.len() - 1].iter().map(|r| r.right).max().unwrap_or(first.right);
+        between(previous_end, last.left, last)
+    });
+    DockSlot::Ready { left, right }
 }
 
 /// Visual preferences synced from `%APPDATA%\rustyfiles\settings.toml`.
@@ -477,21 +498,23 @@ pub struct RfPrefsReader {
 impl RfPrefsReader {
     pub fn new() -> Self {
         let path = dirs::config_dir().map(|d| d.join("rustyfiles").join("settings.toml"));
-        let mut me = Self { path, last_mod: None, cached: RfPrefs::default() };
-        let _ = me.refresh();
-        me
+        Self { path, last_mod: None, cached: RfPrefs::default() }
     }
 
     /// Re-reads `settings.toml` only when its modification timestamp changed. Returns `(prefs, changed)`.
     pub fn refresh(&mut self) -> (RfPrefs, bool) {
         let Some(path) = &self.path else { return (self.cached, false) };
         let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        if mtime.is_some() && mtime == self.last_mod {
+        if mtime == self.last_mod {
             return (self.cached, false);
         }
-        self.last_mod = mtime;
+        if mtime.is_none() {
+            self.last_mod = None;
+            return (self.cached, false);
+        }
         let Ok(raw) = std::fs::read_to_string(path) else { return (self.cached, false) };
         let Ok(tbl) = raw.parse::<toml::Table>() else { return (self.cached, false) };
+        self.last_mod = mtime;
 
         let num = |k: &str, def: f32| tbl.get(k).and_then(|v| v.as_integer().map(|i| i as f32).or_else(|| v.as_float().map(|f| f as f32))).unwrap_or(def);
         let flag = |k: &str, def: bool| tbl.get(k).and_then(|v| v.as_bool()).unwrap_or(def);
@@ -537,5 +560,17 @@ pub fn system_is_dark() -> bool {
         let ok = RegQueryValueExW(key, w!("AppsUseLightTheme"), None, None, Some(&mut val as *mut u32 as *mut u8), Some(&mut len)).is_ok();
         let _ = RegCloseKey(key);
         !ok || val == 0
+    }
+}
+
+#[test]
+fn expanded_player_leaves_room_on_the_right() {
+    let rect = |left, right| PxRect { left, top: 1028, right, bottom: 1078 };
+    let mut islands = [rect(1567, 1911), rect(9, 577), rect(673, 1247)];
+    let slot = dock_gaps(&mut islands, rect(0, 1920), 1.0);
+    assert_eq!(slot, DockSlot::Ready { left: rect(585, 665), right: Some(rect(1255, 1559)) });
+    for hover in [0.0, 1.0] {
+        let layout = crate::layout::Layout::fit(slot, hover).unwrap();
+        assert_eq!(layout.window, rect(1255, 1559));
     }
 }

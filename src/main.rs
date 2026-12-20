@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod layout;
 mod lyrics;
 mod media;
+mod playback;
 mod win;
 
 use std::path::PathBuf;
@@ -16,22 +18,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
+use crate::layout::{BASE_H, BTN, BTN_GAP, CONTROLS_W, COVER, Layout, MAX_UNITS, PAD_X};
 use crate::lyrics::TrackLyrics;
 use crate::media::{Artwork, Media, MediaSnapshot, Transport};
-use crate::win::{DockSlot, PxRect, RfPrefs, RfPrefsReader};
+use crate::playback::{Cue, LyricsCache, TrackKey};
+use crate::win::{DockSlot, RfPrefs, RfPrefsReader};
 
-/// Base dock units (matching rustyfiles' `SIDE_HEIGHT = 48.0` side island scale).
-const BASE_H: f32 = 48.0;
-const PAD_X: f32 = 12.0;
-const COVER: f32 = 24.0;
-const COVER_GAP: f32 = 8.0;
-const TEXT_W: f32 = 228.0;
-const BTN: f32 = 22.0;
-const BTN_GAP: f32 = 2.0;
-const CONTROLS_W: f32 = 6.0 + 3.0 * BTN + 2.0 * BTN_GAP;
-const REST_UNITS: f32 = PAD_X * 2.0 + COVER + COVER_GAP + TEXT_W;
-const MAX_UNITS: f32 = REST_UNITS + CONTROLS_W;
-
+const PRIMARY_SIZE: f32 = 13.0;
+const SECONDARY_SIZE: f32 = 11.0;
+const MAX_DELAY: i64 = 5_000;
 const TRANSITION_MS: f32 = 300.0;
 const HOVER_MS: f32 = 180.0;
 const TICK_FAST: Duration = Duration::from_millis(16);
@@ -42,21 +37,6 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
-pub fn estimate_text_units(s: &str, font_size: f32) -> f32 {
-    let w: f32 = s
-        .chars()
-        .map(|c| match c {
-            ' ' | 'i' | 'l' | 'I' | 'j' | 't' | 'f' | 'r' | '1' | '.' | ',' | ':' | ';' | '\'' | '!' | '|' => 0.34,
-            'W' | 'M' | 'w' | 'm' | '@' | '%' => 0.84,
-            'A'..='Z' => 0.66,
-            c if c.is_ascii() => 0.54,
-            c if c as u32 >= 0x2E80 => 1.02,
-            _ => 0.58,
-        })
-        .sum();
-    w * font_size * 1.06
-}
-
 pub fn marquee_offset_units(text_units: f32, box_units: f32, elapsed_ms: u64, duration_ms: u64) -> f32 {
     if text_units <= box_units {
         return 0.0;
@@ -64,7 +44,7 @@ pub fn marquee_offset_units(text_units: f32, box_units: f32, elapsed_ms: u64, du
     let dur = duration_ms.max(1_800) as f32;
     let hold = (dur * 0.14).clamp(350.0, 850.0);
     let t = ((elapsed_ms as f32 - hold) / (dur - 2.0 * hold).max(900.0)).clamp(0.0, 1.0);
-    (text_units - box_units + 12.0) * (t * t * (3.0 - 2.0 * t))
+    (text_units - box_units + 2.0) * (t * t * (3.0 - 2.0 * t))
 }
 
 fn art_to_image(a: &Artwork) -> Option<Arc<RenderImage>> {
@@ -75,11 +55,13 @@ fn art_to_image(a: &Artwork) -> Option<Arc<RenderImage>> {
 #[derive(Clone, Serialize, Deserialize)]
 struct UserConfig {
     enabled: bool,
+    #[serde(default)]
+    delay_ms: i64,
 }
 
 impl Default for UserConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: true, delay_ms: 0 }
     }
 }
 
@@ -88,10 +70,12 @@ fn config_path() -> Option<PathBuf> {
 }
 
 fn load_config() -> UserConfig {
-    config_path()
+    let mut cfg: UserConfig = config_path()
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cfg.delay_ms = cfg.delay_ms.clamp(-MAX_DELAY, MAX_DELAY);
+    cfg
 }
 
 fn save_config(cfg: &UserConfig) {
@@ -103,48 +87,30 @@ fn save_config(cfg: &UserConfig) {
     }
 }
 
-#[derive(Clone)]
-struct DisplayLine {
-    primary: String,
-    prev_primary: Option<String>,
-    transition: f32,
-    scroll_primary: f32,
-    secondary: String,
-    scroll_secondary: f32,
-    playing: bool,
-    can_previous: bool,
-    can_toggle: bool,
-    can_next: bool,
-    cover: Option<Arc<RenderImage>>,
-    app: String,
-    title: String,
-    artist: String,
-}
-
 struct Core {
     cfg: UserConfig,
     media: Option<Media>,
     snap: MediaSnapshot,
-    track_key: Option<(String, String)>,
-    fetch_gen: u64,
-    lyrics: Option<TrackLyrics>,
+    track_key: Option<TrackKey>,
+    cache: LyricsCache,
+    lyrics: Option<Arc<TrackLyrics>>,
     art: Option<(u64, Arc<RenderImage>)>,
-    cur_primary: String,
-    prev_primary: Option<String>,
+    cue: Cue,
+    prev_primary: Option<SharedString>,
     changed_at: Instant,
-
-    rf_reader: RfPrefsReader,
+    track_started: Instant,
+    paused_at: Option<Instant>,
+    cue_task: Option<Task<()>>,
     rf_prefs: RfPrefs,
     slot: DockSlot,
     dark_fg: bool,
 
     island_win: Option<WindowHandle<IslandView>>,
     island_hwnd: isize,
-    island_visible: bool,
     glass_attached: bool,
-    last_win_rect: PxRect,
+    glass_running: bool,
+    layout: Option<Layout>,
     last_shape_px: (i32, i32, i32),
-
     hovered: bool,
     hover_t: f32,
     hover_anim: Option<Task<()>>,
@@ -152,7 +118,7 @@ struct Core {
     settings_win: Option<WindowHandle<SettingsView>>,
     _media_task: Option<Task<()>>,
     fetch_task: Option<Task<()>>,
-    _loop_task: Option<Task<()>>,
+    dock_task: Option<Task<()>>,
 }
 
 impl Global for Core {}
@@ -178,21 +144,23 @@ fn main() {
                 media: None,
                 snap: MediaSnapshot::default(),
                 track_key: None,
-                fetch_gen: 0,
+                cache: LyricsCache::default(),
                 lyrics: None,
                 art: None,
-                cur_primary: String::new(),
+                cue: Cue::default(),
                 prev_primary: None,
-                changed_at: Instant::now() - Duration::from_secs(1),
-                rf_reader,
+                changed_at: Instant::now(),
+                track_started: Instant::now(),
+                paused_at: None,
+                cue_task: None,
                 rf_prefs,
-                slot: win::find_dock_slot(),
+                slot: DockSlot::Hidden,
                 dark_fg: rf_prefs.dark_theme,
                 island_win: None,
                 island_hwnd: 0,
-                island_visible: false,
                 glass_attached: false,
-                last_win_rect: PxRect::default(),
+                glass_running: false,
+                layout: None,
                 last_shape_px: (0, 0, 0),
                 hovered: false,
                 hover_t: 0.0,
@@ -200,12 +168,11 @@ fn main() {
                 settings_win: None,
                 _media_task: None,
                 fetch_task: None,
-                _loop_task: None,
+                dock_task: None,
             });
 
             open_island_window(cx);
             sync_enabled(cx);
-            start_main_loop(cx);
 
             if !background {
                 open_settings_window(cx);
@@ -231,6 +198,14 @@ fn apply_glass_look(p: &RfPrefs) {
     rf_glass::set_freeze_when_behind(p.hg_freeze_behind);
 }
 
+fn on_message_loop(cx: &App, job: impl FnOnce() + 'static) {
+    cx.foreground_executor()
+        .spawn(async move {
+            job();
+        })
+        .detach();
+}
+
 fn open_island_window(cx: &mut App) {
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(MAX_UNITS), px(BASE_H))))),
@@ -246,12 +221,16 @@ fn open_island_window(cx: &mut App) {
         ..Default::default()
     };
     if let Ok(handle) = cx.open_window_sync(opts, |_, cx| cx.new(|_| IslandView)) {
-        let hwnd = handle.update(cx, |_, window, cx| {
-            window.on_window_should_close(cx, |_, _| false);
-            win::hwnd_of(window)
-        }).unwrap_or(0);
-        win::style_island(hwnd);
-        win::set_island_visible(hwnd, false);
+        let hwnd = handle
+            .update(cx, |_, window, cx| {
+                window.on_window_should_close(cx, |_, _| false);
+                win::hwnd_of(window)
+            })
+            .unwrap_or(0);
+        on_message_loop(cx, move || {
+            win::style_island(hwnd);
+            win::set_island_visible(hwnd, false);
+        });
         let c = cx.global_mut::<Core>();
         c.island_win = Some(handle);
         c.island_hwnd = hwnd;
@@ -278,187 +257,227 @@ fn sync_enabled(cx: &mut App) {
         let c = cx.global_mut::<Core>();
         c.media = None;
         c._media_task = None;
-        c.fetch_task = None;
-        c.snap = MediaSnapshot::default();
-        c.lyrics = None;
-        c.track_key = None;
-        sync_island_geometry(cx);
-        notify_views(cx);
+        on_media_snapshot(MediaSnapshot::default(), cx);
     }
 }
 
 fn on_media_snapshot(snap: MediaSnapshot, cx: &mut App) {
-    let mut fetch_req = None;
+    let c = cx.global_mut::<Core>();
+    let now = Instant::now();
+    let session_changed = c.snap.session != snap.session;
+    let session = snap.session.as_ref();
+    if !session_changed
+        && let (Some(old), Some(new)) = (c.snap.timeline, snap.timeline)
+        && old.duration_ms == new.duration_ms
     {
-        let c = cx.global_mut::<Core>();
-        let art_id = snap.session.as_ref().and_then(|s| s.artwork.as_ref()).map(|a| a.id);
-        if c.art.as_ref().map(|(id, _)| *id) != art_id {
-            c.art = snap.session.as_ref().and_then(|s| s.artwork.as_deref()).and_then(|a| art_to_image(a).map(|im| (a.id, im)));
+        // Keep the existing clock for tiny timestamp jitter, without accumulating drift.
+        let playing = session.is_some_and(|s| s.playing);
+        if old.position_at(now, playing).abs_diff(new.position_at(now, playing)) < 25 {
+            return;
         }
-        let new_key = snap.session.as_ref().filter(|s| !s.title.trim().is_empty()).map(|s| (s.title.clone(), s.artist.clone()));
-        if new_key != c.track_key {
-            c.track_key = new_key.clone();
-            c.lyrics = None;
-            c.fetch_gen = c.fetch_gen.wrapping_add(1);
-            c.fetch_task = None;
-            if let Some((title, artist)) = new_key {
-                fetch_req = Some((c.fetch_gen, title, artist, snap.timeline.map(|t| t.duration_ms)));
-            }
-        }
-        c.snap = snap;
     }
+    let new_key = session.and_then(|s| TrackKey::new(&s.title, &s.artist, snap.timeline.map(|t| t.duration_ms)));
+    let track_changed = new_key != c.track_key;
+    let mut lookup = None;
+    if track_changed {
+        c.fetch_task = None;
+        c.track_key = new_key;
+        c.lyrics = c.track_key.as_ref().and_then(|key| c.cache.get(key));
+        if c.lyrics.is_none() {
+            lookup = c.track_key.clone();
+        }
+        c.cue = Cue::default();
+        c.prev_primary = None;
+        c.track_started = now;
+        c.paused_at = None;
+    }
+    if session.is_some_and(|s| s.playing) {
+        if let Some(paused) = c.paused_at.take() {
+            c.track_started += now.saturating_duration_since(paused);
+        }
+    } else {
+        c.paused_at.get_or_insert(now);
+    }
+    let art = session.and_then(|s| s.artwork.as_deref());
+    if c.art.as_ref().map(|(id, _)| *id) != art.map(|a| a.id) {
+        c.art = art.and_then(|a| art_to_image(a).map(|im| (a.id, im)));
+    }
+    let has_timeline_changed = c.snap.timeline.is_some() != snap.timeline.is_some();
+    c.snap = snap;
 
-    if let Some((generation, title, artist, dur)) = fetch_req {
+    if let Some(key) = lookup {
         let task = cx.spawn(async move |cx| {
-            let fetched = cx.background_executor().spawn(async move { lyrics::fetch(&title, &artist, dur) }).await;
+            // Cancel short-lived selections before starting a blocking WinHTTP request.
+            cx.background_executor().timer(Duration::from_millis(180)).await;
+            let (key, result) = cx.background_executor().spawn(async move {
+                let result = lyrics::fetch(&key.title, &key.artist, key.duration_ms).map(Arc::new);
+                (key, result)
+            }).await;
             cx.update(|cx| {
-                if cx.global::<Core>().fetch_gen == generation {
-                    cx.global_mut::<Core>().lyrics = fetched;
-                    step_lyrics_and_ui(cx);
+                let c = cx.global_mut::<Core>();
+                if c.track_key.as_ref() != Some(&key) {
+                    return;
                 }
+                c.fetch_task = None;
+                if let Some(lyrics) = result {
+                    c.cache.insert(key, lyrics.clone());
+                    c.lyrics = Some(lyrics);
+                }
+                sync_cue(cx);
+                notify_settings(cx);
             });
         });
         cx.global_mut::<Core>().fetch_task = Some(task);
     }
-    step_lyrics_and_ui(cx);
+
+    if track_changed {
+        sync_dock_watch(cx);
+        sync_island_geometry(cx);
+    }
+    sync_cue(cx);
+    if session_changed || track_changed || has_timeline_changed {
+        notify_settings(cx);
+    }
 }
 
-fn start_main_loop(cx: &mut App) {
+// No window enumeration or file polling when neither window needs the Dock.
+fn sync_dock_watch(cx: &mut App) {
+    let c = cx.global_mut::<Core>();
+    if c.track_key.is_none() && c.settings_win.is_none() {
+        c.dock_task = None;
+        c.slot = DockSlot::Hidden;
+        return;
+    }
+    if c.dock_task.is_some() {
+        return;
+    }
     let task = cx.spawn(async move |cx| {
-        let mut last_dock_check = Instant::now() - Duration::from_secs(1);
+        let mut reader = RfPrefsReader::new();
         loop {
+            let (next_reader, prefs, slot) = cx.background_executor().spawn(async move {
+                let (prefs, _) = reader.refresh();
+                (reader, prefs, win::find_dock_slot())
+            }).await;
+            reader = next_reader;
             let delay = cx.update(|cx| {
-                let now = Instant::now();
-                if now.saturating_duration_since(last_dock_check) >= TICK_DOCK {
-                    last_dock_check = now;
-                    poll_dock_and_prefs(cx);
-                }
-                step_lyrics_and_ui(cx);
-                let c = cx.global::<Core>();
-                let transitioning = now.saturating_duration_since(c.changed_at).as_millis() < TRANSITION_MS as u128 + 32;
-                let playing = c.snap.session.as_ref().is_some_and(|s| s.playing);
-                let scrolling = playing && estimate_text_units(&c.cur_primary, 12.5) > TEXT_W;
-                if c.island_visible && (transitioning || scrolling) {
-                    TICK_FAST
+                let c = cx.global_mut::<Core>();
+                let interval = if c.track_key.is_some() { TICK_DOCK } else { Duration::from_secs(1) };
+                let dark = if prefs.adaptive_tone && c.glass_attached {
+                    rf_glass::backdrop_luma(c.island_hwnd).map_or(prefs.dark_theme, |luma| luma < 0.56)
                 } else {
-                    TICK_DOCK
+                    prefs.dark_theme
+                };
+                let prefs_changed = prefs != c.rf_prefs;
+                let slot_changed = slot != c.slot;
+                let tone_changed = dark != c.dark_fg;
+                let running = c.glass_attached && matches!(rf_glass::state(c.island_hwnd), rf_glass::GlassState::Running);
+                let glass_changed = running != c.glass_running;
+                c.glass_running = running;
+                if prefs_changed || slot_changed || tone_changed {
+                    c.dark_fg = dark;
+                    c.rf_prefs = prefs;
+                    c.slot = slot;
+                    if prefs_changed {
+                        apply_glass_look(&prefs);
+                    }
+                    sync_island_geometry(cx);
+                    sync_cue(cx);
+                    if prefs_changed || slot_changed {
+                        notify_settings(cx);
+                    }
+                } else if glass_changed {
+                    notify_island(cx);
                 }
+                interval
             });
             cx.background_executor().timer(delay).await;
         }
     });
-    cx.global_mut::<Core>()._loop_task = Some(task);
+    cx.global_mut::<Core>().dock_task = Some(task);
 }
 
-fn poll_dock_and_prefs(cx: &mut App) {
-    let (prefs, prefs_changed, slot, slot_changed, tone_changed) = {
-        let c = cx.global_mut::<Core>();
-        let (prefs, p_ch) = c.rf_reader.refresh();
-        if p_ch {
-            c.rf_prefs = prefs;
+// Media changes, seeks and user adjustments replace the previous deadline.
+// A short, static line needs no more frames until the next timestamp.
+fn sync_cue(cx: &mut App) {
+    cx.global_mut::<Core>().cue_task = None;
+    let Some(mut delay) = update_cue(cx) else { return };
+    let task = cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(delay).await;
+            let Some(next) = cx.update(update_cue) else { break };
+            delay = next;
         }
-        let slot = win::find_dock_slot();
-        let s_ch = slot != c.slot;
-        c.slot = slot;
-
-        let want_dark = if prefs.adaptive_tone && c.glass_attached {
-            rf_glass::backdrop_luma(c.island_hwnd).map_or(prefs.dark_theme, |luma| luma < 0.56)
-        } else {
-            prefs.dark_theme
-        };
-        let t_ch = want_dark != c.dark_fg;
-        c.dark_fg = want_dark;
-        (prefs, p_ch, slot, s_ch, t_ch)
-    };
-
-    if prefs_changed {
-        apply_glass_look(&prefs);
-    }
-    let _ = slot;
-    if slot_changed || prefs_changed || tone_changed {
-        sync_island_geometry(cx);
-        notify_views(cx);
-    }
+    });
+    cx.global_mut::<Core>().cue_task = Some(task);
 }
 
-fn step_lyrics_and_ui(cx: &mut App) {
+fn update_cue(cx: &mut App) -> Option<Duration> {
+    let c = cx.global_mut::<Core>();
+    c.layout?;
     let now = Instant::now();
-    {
-        let c = cx.global_mut::<Core>();
-        let next_p = compute_raw_lines(c, now).map(|(p, ..)| p).unwrap_or_default();
-        if next_p != c.cur_primary {
-            c.prev_primary = (!c.cur_primary.is_empty() && !next_p.is_empty()).then(|| std::mem::take(&mut c.cur_primary));
-            if c.prev_primary.is_some() {
-                c.changed_at = now;
-            }
-            c.cur_primary = next_p;
-        }
+    let s = c.snap.session.as_ref()?;
+    let timeline = c.snap.timeline;
+    let pos = timeline.map_or(0, |t| t.position_at(now, s.playing));
+    let lyrics = c.lyrics.as_deref().filter(|tl| timeline.is_some() || tl.instrumental);
+    let cue = Cue::new(s, lyrics, pos, c.cfg.delay_ms);
+    if c.cue.primary != cue.primary {
+        c.prev_primary = (!c.cue.primary.is_empty()).then(|| c.cue.primary.clone());
+        c.changed_at = now;
     }
-    sync_island_geometry(cx);
-    notify_views(cx);
+    c.cue = cue;
+    let delay = timeline.and_then(|t| c.cue.next_change(pos, t.duration_ms, s.playing));
+    notify_island(cx);
+    delay
 }
 
 fn sync_island_geometry(cx: &mut App) {
-    let (hwnd, want_show, target_win, shape_w, shape_h, radius_px, opaque, dark_fg, was_vis, was_glass, prev_rect, prev_shape) = {
-        let c = cx.global_mut::<Core>();
-        let has_track = c.cfg.enabled && c.snap.session.as_ref().is_some_and(|s| !s.title.trim().is_empty());
-        match (has_track, c.slot) {
-            (true, DockSlot::Ready { left_island, max_right, scale }) => {
-                let h_px = left_island.height().max(24);
-                let unit_px = h_px as f32 / BASE_H;
-                let gap_px = (8.0 * scale).round() as i32;
-                let x = left_island.right + gap_px;
-                let max_w_px = (MAX_UNITS * unit_px).round() as i32;
-                let rest_w_px = (REST_UNITS * unit_px).round() as i32;
-                let cur_w_px = ((REST_UNITS + CONTROLS_W * c.hover_t) * unit_px).round() as i32;
-
-                if x + rest_w_px > max_right {
-                    // Not enough horizontal room between Left Island and Middle Island.
-                    (c.island_hwnd, false, c.last_win_rect, 0, 0, 0.0, c.rf_prefs.opaque, c.dark_fg, c.island_visible, c.glass_attached, c.last_win_rect, c.last_shape_px)
-                } else {
-                    let allowed_max = max_w_px.min((max_right - x).max(rest_w_px));
-                    let shape_w = cur_w_px.min(allowed_max);
-                    let win_rect = PxRect { left: x, top: left_island.top, right: x + allowed_max, bottom: left_island.top + h_px };
-                    let r_px = (c.rf_prefs.corner_radius * unit_px).min(h_px as f32 * 0.5);
-                    (c.island_hwnd, true, win_rect, shape_w, h_px, r_px, c.rf_prefs.opaque, c.dark_fg, c.island_visible, c.glass_attached, c.last_win_rect, c.last_shape_px)
-                }
-            }
-            _ => {
-                if c.hovered || c.hover_t > 0.0 {
-                    c.hovered = false;
-                    c.hover_t = 0.0;
-                    c.hover_anim = None;
-                }
-                (c.island_hwnd, false, c.last_win_rect, 0, 0, 0.0, c.rf_prefs.opaque, c.dark_fg, c.island_visible, c.glass_attached, c.last_win_rect, c.last_shape_px)
-            }
-        }
-    };
-
+    let c = cx.global_mut::<Core>();
+    let hwnd = c.island_hwnd;
     if hwnd == 0 {
         return;
     }
-
-    if !want_show {
-        if was_vis {
-            win::set_island_visible(hwnd, false);
-            cx.global_mut::<Core>().island_visible = false;
+    let was_glass = c.glass_attached;
+    let layout = c.track_key.as_ref().and_then(|_| Layout::fit(c.slot, c.hover_t));
+    let Some(layout) = layout else {
+        c.hovered = false;
+        c.hover_t = 0.0;
+        c.hover_anim = None;
+        if c.layout.take().is_some() {
+            c.glass_running = false;
+            on_message_loop(cx, move || win::set_island_visible(hwnd, false));
         }
         if was_glass {
             rf_glass::detach(hwnd);
             cx.global_mut::<Core>().glass_attached = false;
         }
         return;
-    }
+    };
 
-    if target_win != prev_rect {
-        win::place_island_window(hwnd, target_win.left, target_win.top, target_win.width(), target_win.height());
-        cx.global_mut::<Core>().last_win_rect = target_win;
-    }
-
-    let r_i = radius_px.round() as i32;
-    if (shape_w, shape_h, r_i) != prev_shape {
-        win::set_rounded_region(hwnd, shape_w, shape_h, radius_px);
-        cx.global_mut::<Core>().last_shape_px = (shape_w, shape_h, r_i);
+    let target_win = layout.window;
+    let shape_w = layout.shape_width;
+    let shape_h = target_win.height();
+    let radius_px = (c.rf_prefs.corner_radius * shape_h as f32 / BASE_H).min(shape_h as f32 * 0.5);
+    let shape = (shape_w, shape_h, radius_px.round() as i32);
+    let need_move = c.layout.is_none_or(|old| old.window != target_win);
+    let need_rgn = shape != c.last_shape_px;
+    let need_show = c.layout.is_none();
+    let dark_fg = c.dark_fg;
+    let opaque = c.rf_prefs.opaque;
+    c.layout = Some(layout);
+    c.last_shape_px = shape;
+    if need_move || need_rgn || need_show {
+        on_message_loop(cx, move || {
+            if need_move {
+                win::place_island_window(hwnd, target_win.left, target_win.top, target_win.width(), target_win.height());
+            }
+            if need_rgn {
+                win::set_rounded_region(hwnd, shape_w, shape_h, radius_px);
+            }
+            if need_show {
+                win::set_island_visible(hwnd, true);
+                rf_glass::shown(hwnd);
+            }
+        });
     }
 
     let opts = rf_glass::GlassOptions {
@@ -473,6 +492,7 @@ fn sync_island_geometry(cx: &mut App) {
         if was_glass {
             rf_glass::detach(hwnd);
             cx.global_mut::<Core>().glass_attached = false;
+            cx.global_mut::<Core>().glass_running = false;
         }
     } else if !was_glass {
         if rf_glass::attach_with(hwnd, opts) {
@@ -480,12 +500,6 @@ fn sync_island_geometry(cx: &mut App) {
         }
     } else {
         rf_glass::set_options(hwnd, opts);
-    }
-
-    if !was_vis {
-        win::set_island_visible(hwnd, true);
-        rf_glass::shown(hwnd);
-        cx.global_mut::<Core>().island_visible = true;
     }
 }
 
@@ -509,9 +523,7 @@ fn set_hovered(on: bool, cx: &mut App) {
             cx.update(|cx| {
                 cx.global_mut::<Core>().hover_t = if done { target } else { val };
                 sync_island_geometry(cx);
-                if let Some(w) = cx.global::<Core>().island_win {
-                    let _ = w.update(cx, |_, _, cx| cx.notify());
-                }
+                notify_island(cx);
             });
             if done {
                 break;
@@ -527,68 +539,27 @@ fn send_transport(t: Transport, cx: &App) {
     }
 }
 
-fn notify_views(cx: &mut App) {
+fn notify_island(cx: &mut App) {
     if let Some(w) = cx.global::<Core>().island_win {
         let _ = w.update(cx, |_, _, cx| cx.notify());
     }
+}
+
+fn notify_settings(cx: &mut App) {
     if let Some(w) = cx.global::<Core>().settings_win {
         let _ = w.update(cx, |_, _, cx| cx.notify());
     }
 }
 
-fn compute_raw_lines(c: &Core, now: Instant) -> Option<(String, String, u64, u64)> {
-    let session = c.snap.session.as_ref()?;
-    let (title, artist) = (session.title.trim(), session.artist.trim());
-    if title.is_empty() {
-        return None;
+fn measured_width(window: &Window, text: &str, weight: FontWeight, size: f32, scale: f32) -> f32 {
+    if text.is_empty() {
+        return 0.0;
     }
-    if let (Some(tl), Some(timeline)) = (c.lyrics.as_ref(), c.snap.timeline) {
-        let pos = timeline.position_at(now, session.playing);
-        if !tl.lines.is_empty() {
-            let idx = tl.lines.partition_point(|l| l.time_ms <= pos);
-            let next = tl.lines[idx..].iter().find(|l| !l.text.is_empty()).map(|l| l.text.as_str());
-            if idx == 0 {
-                return Some((title.into(), next.unwrap_or(artist).into(), pos, tl.lines[0].time_ms.max(2_500)));
-            }
-            let cur = &tl.lines[idx - 1];
-            let end = tl.lines.get(idx).map_or(timeline.duration_ms.max(cur.time_ms + 4_000), |l| l.time_ms);
-            let primary = if cur.text.is_empty() { title } else { &cur.text };
-            let secondary = match next {
-                Some(n) => n.into(),
-                None if !artist.is_empty() => format!("{title} · {artist}"),
-                None => title.into(),
-            };
-            return Some((primary.into(), secondary, pos.saturating_sub(cur.time_ms), end.saturating_sub(cur.time_ms).max(1_800)));
-        }
-        if tl.instrumental {
-            let sec = if artist.is_empty() { "♪ Instrumental".into() } else { format!("♪ {artist}") };
-            return Some((title.into(), sec, now.saturating_duration_since(c.changed_at).as_millis() as u64 % 8_000, 8_000));
-        }
-    }
-    Some((title.into(), artist.into(), now.saturating_duration_since(c.changed_at).as_millis() as u64 % 8_000, 8_000))
-}
-
-fn current_display(c: &Core) -> Option<DisplayLine> {
-    let s = c.snap.session.as_ref()?;
-    let now = Instant::now();
-    let (primary, secondary, elapsed, dur) = compute_raw_lines(c, now)?;
-    let raw_t = (now.saturating_duration_since(c.changed_at).as_secs_f32() * 1000.0 / TRANSITION_MS).clamp(0.0, 1.0);
-    Some(DisplayLine {
-        scroll_primary: marquee_offset_units(estimate_text_units(&primary, 12.5), TEXT_W, elapsed, dur),
-        scroll_secondary: marquee_offset_units(estimate_text_units(&secondary, 10.5), TEXT_W, elapsed, dur),
-        primary,
-        prev_primary: (raw_t < 1.0).then(|| c.prev_primary.clone()).flatten(),
-        transition: ease_out_cubic(raw_t),
-        secondary,
-        playing: s.playing,
-        can_previous: s.can_previous,
-        can_toggle: s.can_toggle,
-        can_next: s.can_next,
-        cover: c.art.as_ref().map(|(_, im)| im.clone()),
-        app: s.app.clone(),
-        title: s.title.clone(),
-        artist: s.artist.clone(),
-    })
+    let mut style = window.text_style();
+    style.font_weight = weight;
+    let run = style.to_run(text.len());
+    let line = window.text_system().layout_line(text, px(size * scale), &[run], None);
+    f32::from(line.width) / scale
 }
 
 struct IslandView;
@@ -596,18 +567,35 @@ struct IslandView;
 impl Render for IslandView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.global::<Core>();
-        let Some(ly) = current_display(c).filter(|_| c.island_visible) else {
+        let (Some(layout), Some(s)) = (c.layout, c.snap.session.as_ref()) else {
             return div().size_full().into_any_element();
         };
 
-        let win_h_logical = f32::from(window.bounds().size.height).max(24.0);
-        let k = (win_h_logical / BASE_H).clamp(0.6, 1.8);
+        let win_h_logical = f32::from(window.bounds().size.height).max(1.0);
+        let k = win_h_logical / BASE_H;
         let ht = c.hover_t;
-        let pill_w = (REST_UNITS + CONTROLS_W * ht) * k;
+        let text_w = layout.text_width;
+        let pill_w = layout.pill_width * k;
+        let now = Instant::now();
+        let ly = &c.cue;
+        let elapsed = now.saturating_duration_since(c.changed_at).as_secs_f32() * 1000.0;
+        let transitioning = c.prev_primary.is_some() && elapsed < TRANSITION_MS;
+        let tr = if transitioning { ease_out_cubic(elapsed / TRANSITION_MS) } else { 1.0 };
+        let fallback = c.paused_at.unwrap_or(now).saturating_duration_since(c.track_started).as_millis() as u64;
+        let (pos, duration) = ly.scroll_clock(c.snap.timeline, now, s.playing, fallback);
+        let primary_w = measured_width(window, &ly.primary, FontWeight::SEMIBOLD, PRIMARY_SIZE, k);
+        let secondary_w = measured_width(window, &ly.secondary, FontWeight::NORMAL, SECONDARY_SIZE, k);
+        let scroll_primary = marquee_offset_units(primary_w, text_w, pos, duration);
+        let scroll_secondary = marquee_offset_units(secondary_w, text_w, pos, duration);
+        let scrolling = primary_w.max(secondary_w) > text_w && s.playing
+            && c.snap.timeline.is_none_or(|t| t.position_at(now, true) < t.duration_ms);
+        if transitioning || scrolling {
+            window.request_animation_frame();
+        }
         let radius = (c.rf_prefs.corner_radius * k).min(win_h_logical * 0.5);
 
         let dark = c.dark_fg;
-        let glass_running = !c.rf_prefs.opaque && matches!(rf_glass::state(c.island_hwnd), rf_glass::GlassState::Running);
+        let glass_running = c.glass_running;
         let bg_fill = if glass_running {
             hsla(0., 0., 0., 0.0)
         } else if dark {
@@ -628,11 +616,10 @@ impl Render for IslandView {
         let hover_fill = if dark { hsla(0., 0., 1., 0.10) } else { hsla(0., 0., 0., 0.08) };
         let plate_fill = if dark { hsla(0., 0., 1., 0.16) } else { hsla(0., 0., 0., 0.14) };
 
-        let alpha = if ly.playing || c.hovered { 1.0 } else { 0.70 };
-        let tr = ly.transition;
+        let alpha = if s.playing || c.hovered { 1.0 } else { 0.80 };
 
-        let cover_el: AnyElement = match ly.cover {
-            Some(im) => gpui_kit::img(im).size(px(COVER * k)).rounded(px(6. * k)).opacity(alpha).flex_shrink_0().into_any_element(),
+        let cover_el: AnyElement = match &c.art {
+            Some((_, im)) => gpui_kit::img(im.clone()).size(px(COVER * k)).rounded(px(7. * k)).opacity(alpha).flex_shrink_0().into_any_element(),
             None => div()
                 .size(px(COVER * k))
                 .rounded(px(6. * k))
@@ -651,15 +638,15 @@ impl Render for IslandView {
             .w_full()
             .h(px(16.5 * k))
             .overflow_hidden()
-            .children(ly.prev_primary.map(|prev| {
+            .children(c.prev_primary.clone().filter(|_| transitioning).map(|prev| {
                 div()
                     .absolute()
                     .left_0()
                     .top(px(-14.0 * tr * k))
                     .whitespace_nowrap()
-                    .text_size(px(12.5 * k))
+                    .text_size(px(PRIMARY_SIZE * k))
                     .line_height(px(16. * k))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(text_primary)
                     .opacity((1.0 - tr) * alpha)
                     .child(prev)
@@ -667,15 +654,15 @@ impl Render for IslandView {
             .child(
                 div()
                     .absolute()
-                    .left(px(-ly.scroll_primary * k))
+                    .left(px(-scroll_primary * k))
                     .top(px(12.0 * (1.0 - tr) * k))
                     .whitespace_nowrap()
-                    .text_size(px(12.5 * k))
+                    .text_size(px(PRIMARY_SIZE * k))
                     .line_height(px(16. * k))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(text_primary)
                     .opacity(tr * alpha)
-                    .child(ly.primary),
+                    .child(ly.primary.clone()),
             );
 
         let secondary_row = (!ly.secondary.is_empty()).then(|| {
@@ -687,19 +674,19 @@ impl Render for IslandView {
                 .child(
                     div()
                         .absolute()
-                        .left(px(-ly.scroll_secondary * k))
+                        .left(px(-scroll_secondary * k))
                         .top(px(5.0 * (1.0 - tr) * k))
                         .whitespace_nowrap()
-                        .text_size(px(10.5 * k))
+                        .text_size(px(SECONDARY_SIZE * k))
                         .line_height(px(13. * k))
                         .text_color(text_secondary)
                         .opacity((0.6 + 0.4 * tr) * alpha)
-                        .child(ly.secondary),
+                        .child(ly.secondary.clone()),
                 )
         });
 
         let text_col = v_flex()
-            .w(px(TEXT_W * k))
+            .w(px(text_w * k))
             .flex_shrink_0()
             .overflow_hidden()
             .child(primary_row)
@@ -736,9 +723,9 @@ impl Render for IslandView {
                 .items_center()
                 .justify_end()
                 .gap(px(BTN_GAP * k))
-                .child(media_btn("dl-prev", L::SkipBack, ly.can_previous, Transport::Previous))
-                .child(media_btn("dl-play", if ly.playing { L::Pause } else { L::Play }, ly.can_toggle, Transport::PlayPause))
-                .child(media_btn("dl-next", L::SkipForward, ly.can_next, Transport::Next))
+                .child(media_btn("dl-prev", L::SkipBack, s.can_previous, Transport::Previous))
+                .child(media_btn("dl-play", if s.playing { L::Pause } else { L::Play }, s.can_toggle, Transport::PlayPause))
+                .child(media_btn("dl-next", L::SkipForward, s.can_next, Transport::Next))
         });
 
         div()
@@ -748,8 +735,7 @@ impl Render for IslandView {
                     .id("docklyrics-pill")
                     .w(px(pill_w))
                     .h_full()
-                    .px(px(PAD_X * k))
-                    .gap(px(COVER_GAP * k))
+                    .px(px(if glass_running { PAD_X * k } else { (PAD_X * k - 1.0).max(0.0) }))
                     .items_center()
                     .rounded(px(radius))
                     .bg(bg_fill)
@@ -768,7 +754,8 @@ impl Render for IslandView {
                         cx.stop_propagation();
                         open_settings_window(cx);
                     })
-                    .child(cover_el)
+                    .child(div().w(px(layout.cover_space * k)).flex_shrink_0().overflow_hidden()
+                        .opacity((layout.cover_space / COVER).min(1.0)).child(cover_el))
                     .child(text_col)
                     .children(controls),
             )
@@ -781,32 +768,35 @@ impl Render for IslandView {
 // ---------------------------------------------------------------------------
 
 fn open_settings_window(cx: &mut App) {
-    if let Some(existing) = cx.global::<Core>().settings_win {
-        if existing
+    if let Some(existing) = cx.global::<Core>().settings_win
+        && existing
             .update(cx, |_, window, cx| {
                 window.activate_window();
                 cx.activate(true);
             })
             .is_ok()
-        {
-            return;
-        }
+    {
+        return;
     }
 
-    let bounds = Bounds::centered(None, size(px(440.), px(350.)), cx);
+    let bounds = Bounds::centered(None, size(px(456.), px(446.)), cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(400.), px(330.))),
+        window_min_size: Some(size(px(456.), px(446.))),
         titlebar: Some(TitlebarOptions { title: Some("DockLyrics".into()), ..Default::default() }),
         is_resizable: false,
         ..Default::default()
     };
 
-    if let Ok(handle) = cx.open_window_sync(opts, |_, cx| cx.new(|_| SettingsView { startup: win::startup_enabled() })) {
+    let logo = media::decode_artwork(include_bytes!("../assets/icon.png"), 96, 0).as_ref().and_then(art_to_image);
+    if let Ok(handle) = cx.open_window_sync(opts, |_, cx| cx.new(|_| SettingsView { startup: win::startup_enabled(), logo })) {
         let _ = handle.update(cx, |_, window, cx| {
             let dark = cx.global::<Core>().rf_prefs.dark_theme;
+            // A launcher can override the process's first ShowWindow with SW_HIDE.
+            let hwnd = win::hwnd_of(window);
+            window.on_next_frame(move |_, cx| on_message_loop(cx, move || win::ensure_settings_visible(hwnd)));
             unsafe {
-                let h = windows::Win32::Foundation::HWND(win::hwnd_of(window) as *mut _);
+                let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
                 let flag: u32 = u32::from(dark);
                 let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
                     h,
@@ -818,6 +808,7 @@ fn open_settings_window(cx: &mut App) {
             window.on_window_should_close(cx, |_, cx| {
                 cx.defer(|cx| {
                     cx.global_mut::<Core>().settings_win = None;
+                    sync_dock_watch(cx);
                 });
                 true
             });
@@ -825,11 +816,21 @@ fn open_settings_window(cx: &mut App) {
         });
         cx.activate(true);
         cx.global_mut::<Core>().settings_win = Some(handle);
+        sync_dock_watch(cx);
     }
 }
 
 struct SettingsView {
     startup: bool,
+    logo: Option<Arc<RenderImage>>,
+}
+
+fn adjust_timing(delta: i64, cx: &mut Context<SettingsView>) {
+    let cfg = &mut cx.global_mut::<Core>().cfg;
+    cfg.delay_ms = if delta == 0 { 0 } else { (cfg.delay_ms + delta).clamp(-MAX_DELAY, MAX_DELAY) };
+    save_config(cfg);
+    sync_cue(cx);
+    cx.notify();
 }
 
 impl Render for SettingsView {
@@ -839,159 +840,156 @@ impl Render for SettingsView {
         let enabled = c.cfg.enabled;
         let startup = self.startup;
 
-        let bg = if dark { hsla(222. / 360., 0.16, 0.10, 1.0) } else { hsla(210. / 360., 0.20, 0.97, 1.0) };
-        let card_bg = if dark { hsla(222. / 360., 0.14, 0.14, 1.0) } else { hsla(0., 0., 1.0, 1.0) };
-        let border = if dark { hsla(0., 0., 1., 0.09) } else { hsla(0., 0., 0., 0.09) };
-        let fg = if dark { hsla(0., 0., 0.96, 1.0) } else { hsla(222. / 360., 0.20, 0.12, 1.0) };
-        let sub = if dark { hsla(0., 0., 0.72, 1.0) } else { hsla(222. / 360., 0.12, 0.40, 1.0) };
-        let accent = hsla(212. / 360., 0.88, 0.55, 1.0);
-        let danger = hsla(0. / 360., 0.72, 0.54, 1.0);
+        let color = |night, day| Hsla::from(rgb(if dark { night } else { day }));
+        let bg = color(0x13151b, 0xf3f5fa);
+        let surface = color(0x1e222b, 0xffffff);
+        let edge = color(0x303541, 0xdfe4ed);
+        let fg = color(0xf3f5fb, 0x151b2a);
+        let muted = color(0xaab3c6, 0x55627a);
+        let accent = color(0x4483ed, 0x2966d2);
+        let subtle = color(0x292f3d, 0xeef2fa);
+        let pressed = color(0x364259, 0xdce8ff);
+        let delay = c.cfg.delay_ms;
 
-        let dock_status = match c.slot {
-            DockSlot::Ready { .. } => ("Connected to rustyfiles Dock", hsla(142. / 360., 0.70, 0.45, 1.0)),
-            DockSlot::PanelOpen => ("Start / panel open (lyrics paused)", hsla(38. / 360., 0.85, 0.52, 1.0)),
-            DockSlot::Hidden => ("Waiting for rustyfiles Dock...", sub),
+        let (dock_label, status_color) = match c.slot {
+            _ if !enabled => ("Lyrics turned off", muted),
+            DockSlot::Ready { .. } if Layout::fit(c.slot, 0.0).is_none() =>
+                ("Waiting for more space on the Dock", color(0xf7b55b, 0xb76311)),
+            DockSlot::Ready { .. } => ("Connected to rustyfiles Dock", color(0x50d6a0, 0x148760)),
+            DockSlot::PanelOpen => ("Hidden while a Dock panel is open", muted),
+            DockSlot::Hidden => ("Waiting for rustyfiles Dock", muted),
+        };
+        let (title, subtitle, status) = match &c.snap.session {
+            Some(s) if !s.title.trim().is_empty() => {
+                let detail = if s.artist.is_empty() { s.app.clone() } else { format!("{} · {}", s.artist, s.app) };
+                let state = match &c.lyrics {
+                    _ if !s.playing => "Paused",
+                    _ if c.fetch_task.is_some() => "Loading",
+                    Some(tl) if tl.instrumental => "Instrumental",
+                    _ if c.snap.timeline.is_none() => "No timing",
+                    Some(_) => "Synced",
+                    None => "No lyrics",
+                };
+                (s.title.clone(), detail, Some(state))
+            }
+            _ if !enabled => ("Music detection is off".into(), "Turn on lyrics to follow your music.".into(), None),
+            _ => ("Waiting for music".into(), "Play a song in Spotify, Apple Music or YouTube Music.".into(), None),
         };
 
-        let track_status = match current_display(c) {
-            Some(d) if !d.artist.is_empty() => format!("{}: {} — {}", d.app, d.title, d.artist),
-            Some(d) => format!("{}: {}", d.app, d.title),
-            None => "No active music session (Spotify, Apple Music, YouTube Music)".to_string(),
+        let toggle = |id: &'static str, on: bool| {
+            div().id(id).w(px(38.)).h(px(22.)).rounded_full()
+                .bg(if on { accent } else { color(0x525b70, 0x9ba6ba) })
+                .p(px(3.)).flex().items_center().when(on, |d| d.justify_end())
+                .cursor_pointer().hover(|d| d.opacity(0.85))
+                .child(div().size(px(16.)).rounded_full().bg(rgb(0xffffff)))
         };
-
-        let toggle_pill = |id: &'static str, on: bool| {
-            let track_col = if on { accent } else if dark { hsla(0., 0., 1., 0.18) } else { hsla(0., 0., 0., 0.18) };
-            div()
-                .id(id)
-                .w(px(40.))
-                .h(px(22.))
-                .rounded_full()
-                .bg(track_col)
-                .p(px(2.))
-                .flex()
-                .items_center()
-                .when(on, |d| d.justify_end())
-                .cursor_pointer()
-                .child(div().size(px(18.)).rounded_full().bg(hsla(0., 0., 1., 1.0)))
+        let label = |name: &'static str, help: &'static str| {
+            v_flex().gap(px(2.))
+                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(fg).child(name))
+                .child(div().text_size(px(11.5)).text_color(muted).child(help))
         };
+        let row = || h_flex().h(px(60.)).px(px(15.)).items_center().justify_between();
+        let separator = || div().mx(px(15.)).h(px(1.)).bg(edge);
+        let timing_btn = |id: &'static str, text: String, delta: i64| {
+            let active = match delta {
+                0 => delay != 0,
+                n if n < 0 => delay > -MAX_DELAY,
+                _ => delay < MAX_DELAY,
+            };
+            div().id(id).h(px(30.)).w(px(if delta == 0 { 68. } else { 30. }))
+                .flex().items_center().justify_center().rounded(px(7.)).bg(subtle)
+                .text_color(fg).font_weight(FontWeight::MEDIUM)
+                .text_size(px(if delta == 0 { 12. } else { 16. }))
+                .when(!active && delta != 0, |d| d.opacity(0.4))
+                .when(active, |d| d.cursor_pointer().hover(move |d| d.bg(pressed))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| adjust_timing(delta, cx))))
+                .child(text)
+        };
+        let delay_label = if delay == 0 { "0.00 s".into() } else { format!("{:+.2} s", delay as f32 / 1000.) };
+        let card = || v_flex().bg(surface).rounded(px(13.)).border_1().border_color(edge);
 
-        v_flex()
-            .size_full()
-            .bg(bg)
-            .p(px(20.))
-            .justify_between()
-            .child(
-                v_flex()
-                    .gap(px(14.))
-                    .child(
-                        h_flex()
-                            .gap(px(10.))
-                            .items_center()
-                            .child(
-                                div()
-                                    .size(px(36.))
-                                    .rounded(px(10.))
-                                    .bg(accent)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(Icon::new(L::Music).size(px(18.)).text_color(hsla(0., 0., 1., 1.0))),
-                            )
-                            .child(
-                                v_flex()
-                                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(fg).child("DockLyrics"))
-                                    .child(div().text_size(px(12.)).text_color(sub).child("v0.1.0 · Synchronized lyrics for the rustyfiles Dock")),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .p(px(12.))
-                            .gap(px(4.))
-                            .rounded(px(10.))
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(border)
-                            .child(
-                                h_flex()
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .child(div().size(px(8.)).rounded_full().bg(dock_status.1))
-                                    .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(fg).child(dock_status.0)),
-                            )
-                            .child(div().text_size(px(11.5)).text_color(sub).truncate().child(track_status)),
-                    )
-                    .child(
-                        v_flex()
-                            .rounded(px(10.))
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(border)
-                            .child(
-                                h_flex()
-                                    .px(px(14.))
-                                    .py(px(11.))
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        v_flex()
-                                            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(fg).child("Show synchronized lyrics"))
-                                            .child(div().text_size(px(11.)).text_color(sub).child("Display synced LRCLIB lyrics next to the Left Island")),
-                                    )
-                                    .child(toggle_pill("sw-enabled", enabled).on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        let next = !cx.global::<Core>().cfg.enabled;
-                                        cx.global_mut::<Core>().cfg.enabled = next;
-                                        save_config(&cx.global::<Core>().cfg);
-                                        sync_enabled(cx);
-                                        notify_views(cx);
-                                    })),
-                            )
-                            .child(div().h(px(1.)).w_full().bg(border))
-                            .child(
-                                h_flex()
-                                    .px(px(14.))
-                                    .py(px(11.))
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        v_flex()
-                                            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(fg).child("Start with Windows"))
-                                            .child(div().text_size(px(11.)).text_color(sub).child("Launch silently in the background when you sign in")),
-                                    )
-                                    .child(toggle_pill("sw-startup", startup).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|me, _, _, cx| {
-                                            let want = !me.startup;
-                                            if win::set_startup(want) {
-                                                me.startup = want;
-                                                cx.notify();
-                                            }
-                                        }),
-                                    )),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_size(px(11.)).text_color(sub).child("Closing this window keeps DockLyrics active."))
-                    .child(
-                        div()
-                            .id("btn-quit")
-                            .px(px(12.))
-                            .py(px(6.))
-                            .rounded(px(7.))
-                            .bg(danger)
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                let hwnd = cx.global::<Core>().island_hwnd;
-                                if hwnd != 0 {
-                                    rf_glass::detach(hwnd);
-                                }
-                                cx.quit();
-                            })
-                            .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(hsla(0., 0., 1., 1.0)).child("Quit DockLyrics")),
-                    ),
-            )
+        v_flex().size_full().bg(bg).p(px(20.)).justify_between()
+            .child(h_flex().items_center().gap(px(11.))
+                .children(self.logo.as_ref().map(|im| gpui_kit::img(im.clone()).size(px(42.))))
+                .child(v_flex().flex_1().gap(px(2.))
+                    .child(h_flex().items_center().gap(px(8.))
+                        .child(div().text_size(px(19.)).font_weight(FontWeight::SEMIBOLD).text_color(fg).child("DockLyrics"))
+                        .child(div().text_size(px(11.5)).text_color(muted).child(concat!("v", env!("CARGO_PKG_VERSION")))))
+                    .child(h_flex().gap(px(6.)).items_center()
+                        .child(div().size(px(7.)).rounded_full().bg(status_color))
+                        .child(div().text_size(px(12.)).text_color(muted).child(dock_label)))))
+            .child(card().child(h_flex().p(px(13.)).items_center().gap(px(11.))
+                .child(match &c.art {
+                    Some((_, im)) => gpui_kit::img(im.clone()).size(px(40.)).rounded(px(8.)).flex_shrink_0().into_any_element(),
+                    None => div().size(px(40.)).rounded(px(8.)).bg(subtle).flex_shrink_0()
+                        .flex().items_center().justify_center()
+                        .child(Icon::new(L::Music).size(px(19.)).text_color(color(0x8cbafe, 0x2858b9))).into_any_element(),
+                })
+                .child(v_flex().min_w_0().flex_1().gap(px(3.))
+                    .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(fg).child(title))
+                    .child(div().truncate().text_size(px(11.5)).text_color(muted).child(subtitle)))
+                .children(status.map(|state| div().flex_shrink_0().rounded(px(6.)).px(px(8.)).py(px(4.))
+                    .bg(subtle).text_color(color(0xaacaff, 0x2858b9)).text_size(px(11.5)).child(state)))))
+            .child(card()
+                .child(row()
+                    .child(label("Show lyrics", "Follow the current and next lines on the Dock."))
+                    .child(toggle("sw-enabled", enabled).on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                        let cfg = &mut cx.global_mut::<Core>().cfg;
+                        cfg.enabled = !cfg.enabled;
+                        save_config(cfg);
+                        sync_enabled(cx);
+                        cx.notify();
+                    }))))
+                .child(separator())
+                .child(row()
+                    .child(label("Lyrics timing", "− earlier, + later. Click the time to reset."))
+                    .child(h_flex().gap(px(3.))
+                        .child(timing_btn("earlier", "−".into(), -250))
+                        .child(timing_btn("reset", delay_label, 0))
+                        .child(timing_btn("later", "+".into(), 250))))
+                .child(separator())
+                .child(row()
+                    .child(label("Start with Windows", "Run in the background when you sign in."))
+                    .child(toggle("sw-startup", startup).on_mouse_down(MouseButton::Left,
+                        cx.listener(|me, _, _, cx| {
+                            let want = !me.startup;
+                            if win::set_startup(want) {
+                                me.startup = want;
+                                cx.notify();
+                            }
+                        })))))
+            .child(h_flex().items_center().justify_between()
+                .child(div().text_size(px(11.5)).text_color(muted).child("Closing this window keeps DockLyrics running."))
+                .child(div().id("btn-quit").px(px(10.)).py(px(6.)).rounded(px(7.)).cursor_pointer()
+                    .text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(color(0xffa69c, 0xb42f31))
+                    .hover(move |d| d.bg(subtle))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        let hwnd = cx.global::<Core>().island_hwnd;
+                        if hwnd != 0 {
+                            rf_glass::detach(hwnd);
+                        }
+                        cx.quit();
+                    })
+                    .child("Quit DockLyrics")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UserConfig, marquee_offset_units};
+
+    #[test]
+    fn older_settings_keep_the_enabled_flag_with_zero_delay() {
+        let cfg: UserConfig = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.delay_ms, 0);
+    }
+
+    #[test]
+    fn scrolling_holds_both_ends_and_never_moves_text_that_fits() {
+        assert_eq!(marquee_offset_units(110., 110., 2500, 3000), 0.);
+        assert_eq!(marquee_offset_units(180., 110., 100, 3000), 0.);
+        assert_eq!(marquee_offset_units(180., 110., 1500, 3000), 36.);
+        assert_eq!(marquee_offset_units(180., 110., 2900, 3000), 72.);
     }
 }

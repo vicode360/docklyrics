@@ -58,7 +58,7 @@ pub struct Timeline {
 impl Timeline {
     pub fn position_at(&self, now: Instant, playing: bool) -> u64 {
         let moved = if playing { now.saturating_duration_since(self.at).as_millis() as u64 } else { 0 };
-        (self.position_ms + moved).min(self.duration_ms)
+        self.position_ms.saturating_add(moved).min(self.duration_ms)
     }
 }
 
@@ -134,9 +134,11 @@ pub fn is_music_source(aumid: &str, album: &str) -> bool {
 }
 
 pub fn timeline_of(start: i64, end: i64, position: i64, age: i64, now: Instant) -> Option<Timeline> {
-    let length = end.checked_sub(start).filter(|l| *l > 0)?;
-    let at = now.checked_sub(Duration::from_nanos(age.max(0) as u64 * 100)).unwrap_or(now);
-    Some(Timeline { duration_ms: (length / 10_000) as u64, position_ms: ((position - start).clamp(0, length) / 10_000) as u64, at })
+    let length = end.checked_sub(start).filter(|l| *l >= 10_000)?;
+    let age = Duration::from_nanos((age.max(0) as u64).saturating_mul(100));
+    let at = now.checked_sub(age).unwrap_or(now);
+    let relative = position.saturating_sub(start).clamp(0, length);
+    Some(Timeline { duration_ms: (length / 10_000) as u64, position_ms: (relative / 10_000) as u64, at })
 }
 
 fn now_ticks() -> i64 {
@@ -144,7 +146,7 @@ fn now_ticks() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| TO_1970 + (d.as_nanos() / 100) as i64).unwrap_or(0)
 }
 
-fn decode_artwork(bytes: &[u8], size: u32, id: u64) -> Option<Artwork> {
+pub fn decode_artwork(bytes: &[u8], size: u32, id: u64) -> Option<Artwork> {
     let img = image::load_from_memory(bytes).ok()?;
     let fitted = img.resize_to_fill(size, size, image::imageops::FilterType::Triangle);
     let mut bgra = fitted.to_rgba8().into_raw();
@@ -220,8 +222,10 @@ pub fn subscribe_music(callback: impl Fn(&MediaSnapshot) + Send + Sync + 'static
                 }
                 Msg::Read => {}
             }
-            loop {
-                match rx.recv_timeout(BURST) {
+            // Continuous timeline events must not postpone reads indefinitely.
+            let deadline = Instant::now() + BURST;
+            while Instant::now() < deadline {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(Msg::Quit) => break 'run,
                     Ok(Msg::Transport(t)) => reader.send(t),
                     Ok(Msg::Read) => continue,
@@ -369,7 +373,7 @@ impl Reader {
         let timeline = session.GetTimelineProperties().ok().and_then(|t| {
             let ticks = |v: windows::core::Result<windows::Foundation::TimeSpan>| v.map(|d| d.Duration).unwrap_or(0);
             let updated = t.LastUpdatedTime().map(|d| d.UniversalTime).unwrap_or(0);
-            let age = if updated > 0 { now_ticks() - updated } else { 0 };
+            let age = if updated > 0 { now_ticks().saturating_sub(updated) } else { 0 };
             timeline_of(ticks(t.StartTime()), ticks(t.EndTime()), ticks(t.Position()), age, Instant::now())
         });
 
@@ -401,6 +405,17 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_compensates_for_latency_only_while_playing() {
+        let now = Instant::now();
+        let tl = timeline_of(10_000, 50_010_000, 20_010_000, 1_000_000, now).unwrap();
+        assert_eq!(tl.position_at(now, true), 2100);
+        assert_eq!(tl.position_at(now + Duration::from_secs(1), false), 2000);
+        assert_eq!(tl.position_at(now + Duration::from_secs(8), true), 5000);
+        assert!(timeline_of(0, 0, 0, 0, now).is_none());
+        assert_eq!(timeline_of(1, 50_000, i64::MIN, -1, now).unwrap().position_ms, 0);
+    }
 
     #[test]
     fn filters_music_players_and_rejects_regular_videos() {
