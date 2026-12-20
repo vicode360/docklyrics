@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="50%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bg)" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="4"/>
+  <!-- Musical note -->
+  <path d="M98 76v76.5a22 22 0 1 1-14-20.5V68c0-5.5 3.8-10.2 9.2-11.4l40-8.8c7.1-1.6 13.8 3.8 13.8 11.1V136a22 22 0 1 1-14-20.5V79.2L98 87z" fill="url(#accent)"/>
+  <!-- Synced lyric pill lines at bottom -->
+  <rect x="48" y="186" width="160" height="12" rx="6" fill="#F8FAFC" fill-opacity="0.95"/>
+  <rect x="68" y="206" width="120" height="9" rx="4.5" fill="#94A3B8" fill-opacity="0.7"/>
+</svg>
